@@ -13,7 +13,7 @@
 // **In an encrypted garden they are encrypted.** The block text of an unsaved
 // edit is the body of a note; writing it to IndexedDB in the clear would undo
 // the point of the garden being encrypted. Drafts are sealed to the garden's
-// own X25519 recipient, exactly as its note files are, so what is at rest is no
+// own recipient, exactly as its note files are, so what is at rest is no
 // more readable than the garden itself — and recovery happens after unlock,
 // which is where it belongs anyway, since the user cannot act on a recovered
 // draft while the garden is locked.
@@ -48,7 +48,7 @@ export interface Draft {
  * A draft as stored. Either the blocks are there in the clear (a plain
  * garden), or `sealed` holds them as age ciphertext and nothing else does.
  */
-interface StoredDraft {
+export interface StoredDraft {
   /** `${scope}\u0000${pageName}`. */
   key: string
   scope: string
@@ -71,7 +71,7 @@ let db: IDBDatabase | null = null
  */
 export function draftScope(): string {
   const { kind, gardenId } = activeBackend()
-  return kind === 'local' ? `local:${gardenId}` : kind
+  return kind === 'local' ? localDraftScope(String(gardenId)) : kind
 }
 
 export function draftKey(scope: string, pageName: string): string {
@@ -348,6 +348,63 @@ export async function hasStaleDraft(
 export async function clearAllDrafts(): Promise<void> {
   const store = await objectStore('readwrite')
   await request(store.clear(), 'clear drafts')
+}
+
+/** The scope of a local-folder garden's drafts, whether or not it is open. */
+export function localDraftScope(gardenId: string): string {
+  return `local:${gardenId}`
+}
+
+/**
+ * The records to write back when one garden's key changes: that garden's
+ * sealed drafts, re-encrypted.
+ *
+ * A sealed draft is an age file like any note, so the garden's own per-file
+ * upgrade step applies to it unchanged: `reencrypt` returns the new bytes, or
+ * `undefined` for a draft that needs nothing. One that no key opens (it
+ * throws) is left out, and so left as it was — it was already unrecoverable,
+ * and removing it is not this function's call. Plain drafts and other gardens'
+ * drafts are never returned.
+ *
+ * Pure, so the decision is testable without a database. O(records).
+ *
+ * @example
+ * sealedRewrites(all, localDraftScope('notes'), (sealed) => wasm.reencrypt(sealed, keys))
+ */
+export function sealedRewrites(
+  records: StoredDraft[],
+  scope: string,
+  reencrypt: (sealed: Uint8Array) => Uint8Array | undefined
+): StoredDraft[] {
+  const out: StoredDraft[] = []
+  for (const stored of records) {
+    // A record with no scope predates scoping and belongs to a server garden.
+    if ((stored.scope ?? 'server') !== scope || !stored.sealed) continue
+    let sealed: Uint8Array | undefined
+    try {
+      sealed = reencrypt(stored.sealed)
+    } catch {
+      continue
+    }
+    if (sealed) out.push({ ...stored, sealed })
+  }
+  return out
+}
+
+/**
+ * Re-encrypt one garden's sealed drafts in the draft store, so unsaved work
+ * survives a change of that garden's key. Returns how many were rewritten.
+ * Which records, and how, is `sealedRewrites`.
+ */
+export async function rewriteSealedDrafts(
+  scope: string,
+  reencrypt: (sealed: Uint8Array) => Uint8Array | undefined
+): Promise<number> {
+  const store = await objectStore('readwrite')
+  const all = await request<StoredDraft[]>(store.getAll(), 'rewrite drafts')
+  const rewrites = sealedRewrites(all ?? [], scope, reencrypt)
+  for (const record of rewrites) store.put(record)
+  return rewrites.length
 }
 
 /** Clear the open garden's drafts, leaving other gardens' alone. */

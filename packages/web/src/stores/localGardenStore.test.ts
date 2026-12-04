@@ -26,6 +26,10 @@ vi.mock('./gardenSwitch', () => ({ activateGarden, clearGardenState }))
 const wasmPath = fileURLToPath(new URL('../lib/wasm/generated/tend_wasm_bg.wasm', import.meta.url))
 const built = existsSync(wasmPath)
 
+// Written by `cargo test -p tend-wasm`; see lib/wasm/bridge.test.ts.
+const FIXTURES = fileURLToPath(new URL('../../../../crates/tend-wasm/tests/fixtures/', import.meta.url))
+const legacyFixtures = existsSync(`${FIXTURES}legacy-identity.age`)
+
 const PASSPHRASE = 'correct-horse-battery-staple'
 
 /**
@@ -274,6 +278,93 @@ describe.skipIf(!built)('local garden store', () => {
       expect(store().status).toEqual({ state: 'unsupported' })
       expect(store().gardens).toEqual([])
     })
+  })
+
+  // A garden from before post-quantum keys: an ordinary encrypted garden whose
+  // key file and one note are swapped for the Rust suite's legacy fixtures.
+  describe.skipIf(!legacyFixtures)('opening a garden still on its old key', () => {
+    const NOTE = 'pages/Old.md.age'
+
+    async function legacyGarden() {
+      await withRoot()
+      await store().create({ name: 'Old', passphrase: PASSPHRASE })
+      await store().close()
+      root.seedFile('old/.tend/identity.age', new Uint8Array(readFileSync(`${FIXTURES}legacy-identity.age`)))
+      root.seedFile(`old/${NOTE}`, new Uint8Array(readFileSync(`${FIXTURES}legacy-note.md.age`)))
+      activateGarden.mockClear()
+    }
+
+    const isPostQuantum = (path: string) =>
+      new TextDecoder().decode(root.bytesAt(path) ?? new Uint8Array()).includes('mlkem768x25519')
+
+    it('asks before upgrading, and changes nothing until told to', async () => {
+      await legacyGarden()
+      const before = root.snapshot()
+
+      expect(await store().open('old', PASSPHRASE)).toEqual({
+        needsPassphrase: false,
+        needsUpgrade: true,
+      })
+
+      // Not opened, not an error, and the folder is exactly as it was.
+      expect(store().openId).toBeNull()
+      expect(store().error).toBeNull()
+      expect(activateGarden).not.toHaveBeenCalled()
+      expect(root.snapshot()).toEqual(before)
+      const { localSession } = await import('../lib/local/localBackend')
+      expect(localSession()).toBeNull()
+    }, 60_000)
+
+    it('a wrong passphrase is still just a wrong passphrase', async () => {
+      await legacyGarden()
+      const before = root.snapshot()
+
+      // Even with the upgrade agreed to: no passphrase, no upgrade.
+      expect(await store().open('old', 'wrong', true)).toEqual({ needsPassphrase: true })
+      expect(store().error).toBeTruthy()
+      expect(store().openId).toBeNull()
+      expect(root.snapshot()).toEqual(before)
+    }, 60_000)
+
+    it('upgrades and opens once the person agrees', async () => {
+      await legacyGarden()
+
+      expect(await store().open('old', PASSPHRASE, true)).toEqual({
+        needsPassphrase: false,
+        upgraded: { rewritten: 1, unreadable: [], pending: false },
+      })
+
+      expect(store().openId).toBe('old')
+      expect(activateGarden).toHaveBeenCalledTimes(1)
+      expect(isPostQuantum(`old/${NOTE}`)).toBe(true)
+      expect(root.bytesAt('old/.tend/upgrade.pending')).toBeUndefined()
+
+      // The session holds the upgraded keys: it can write, and can still read
+      // a copy of the note from before.
+      const { localSession } = await import('../lib/local/localBackend')
+      const { loadWasm } = await import('../lib/wasm')
+      const wasm = await loadWasm()
+      const identity = localSession()!.identity!
+      expect(wasm.identity_to_recipient(identity)).toMatch(/^age1pq1/)
+      expect(
+        wasm.decrypt_with_identity(new Uint8Array(readFileSync(`${FIXTURES}legacy-note.md.age`)), identity)
+      ).toBe('note from before the upgrade')
+
+      // From then on it opens like any encrypted garden.
+      await store().close()
+      expect(await store().open('old', PASSPHRASE)).toEqual({ needsPassphrase: false })
+      expect(store().openId).toBe('old')
+    }, 60_000)
+
+    it('the agreement does nothing to a garden that needs no upgrade', async () => {
+      await withRoot()
+      await store().create({ name: 'New', passphrase: PASSPHRASE })
+      await store().close()
+      const before = root.snapshot()
+
+      expect(await store().open('new', PASSPHRASE, true)).toEqual({ needsPassphrase: false })
+      expect(root.snapshot()).toEqual(before)
+    }, 60_000)
   })
 })
 

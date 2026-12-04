@@ -22,6 +22,7 @@
 import { LocalFolderStore } from './LocalFolderStore'
 import { gardenIdFromName, type LocalGarden, type RegistryStore } from './registry'
 import { loadWasm } from '../wasm'
+import type { UpgradeSummary } from '../gardenUnlock'
 
 /** Nothing usable: no picker (not Chromium), or the user dismissed it. */
 export class RootUnavailableError extends Error {
@@ -204,11 +205,119 @@ export async function unlockLocalGarden(
   store: LocalFolderStore,
   passphrase: string
 ): Promise<string> {
-  const wrapped = await store.read('.tend/identity.age')
+  const wrapped = await store.read(IDENTITY_PATH)
   if (!wrapped) throw new Error('This garden has no identity file; it may not be encrypted')
 
   const wasm = await loadWasm()
   return wasm.unwrap_identity(wrapped.bytes, passphrase)
+}
+
+// --- upgrading a garden's encryption -----------------------------------------
+//
+// Concept inventory:
+//   key file        `.tend/identity.age`: the garden's keys behind the
+//                   passphrase. One line for a post-quantum key; a garden made
+//                   before Tend used those has one X25519 key instead.
+//   upgrade marker  `.tend/upgrade.pending`: there from the moment an upgrade
+//                   starts until every readable file has been rewritten.
+//   localGardenNeedsUpgrade   (store, unlocked keys) -> must it be upgraded?
+//   upgradeLocalGarden        do it: add a post-quantum key, rewrite the files
+//
+// The same two steps, the same files and the same marker as the server's
+// `EncryptedFileManager::upgrade_keys` / `upgrade_files`, so a folder upgraded
+// half-way by one can be finished by the other. The per-file work is the
+// server's own code, through the wasm bridge's `reencrypt`.
+
+/** The passphrase-wrapped key file. */
+const IDENTITY_PATH = '.tend/identity.age'
+
+/** Present while an upgrade is unfinished. Its contents do not matter. */
+const UPGRADE_MARKER = '.tend/upgrade.pending'
+
+/**
+ * Whether an unlocked garden must be upgraded before it is opened: it has only
+ * its old X25519 key, or an earlier upgrade was interrupted before every file
+ * was rewritten.
+ *
+ * @example
+ * // A garden created today: a post-quantum key, no marker.
+ * await localGardenNeedsUpgrade(store, identity) // false
+ */
+export async function localGardenNeedsUpgrade(
+  store: LocalFolderStore,
+  identity: string
+): Promise<boolean> {
+  const wasm = await loadWasm()
+  return wasm.identity_needs_upgrade(identity) || (await store.exists(UPGRADE_MARKER))
+}
+
+/**
+ * Upgrade an encrypted garden to a post-quantum key, in place.
+ *
+ * 1. The marker goes down first, so a crash at any later point leaves a garden
+ *    that still asks to be upgraded rather than one that looks finished.
+ * 2. A post-quantum key is added to the key file. The old key stays on a
+ *    second line, for reading files not yet rewritten and old copies of them.
+ * 3. Every `.age` file in the garden not already post-quantum is re-encrypted.
+ *    A file no key opens is left untouched and reported, and does not stop the
+ *    rest. `rewriteElsewhere` is handed the same per-file step for anything
+ *    sealed to this garden's key outside its folder (unsaved drafts).
+ * 4. The marker is removed.
+ *
+ * Re-runnable: each step recognizes work already done, so running it again
+ * after an interruption finishes the job. A wrong passphrase, or the folder
+ * becoming unavailable, throws; whatever was rewritten stays rewritten, every
+ * file still opens, and the marker remains.
+ *
+ * Cost: one read of every `.age` file and one write of each that needed
+ * rewriting — O(total bytes), one file in memory at a time. No scrypt runs per
+ * file, so a garden of thousands of notes takes seconds.
+ *
+ * Returns the upgraded keys, for the caller to hold as the session's identity.
+ */
+export async function upgradeLocalGarden(
+  store: LocalFolderStore,
+  passphrase: string,
+  rewriteElsewhere?: (reencrypt: (sealed: Uint8Array) => Uint8Array | undefined) => Promise<void>
+): Promise<{ identity: string; upgrade: UpgradeSummary }> {
+  const wasm = await loadWasm()
+  // Also the passphrase check: nothing is written if this throws.
+  const before = await unlockLocalGarden(store, passphrase)
+
+  await store.write(UPGRADE_MARKER, new Uint8Array())
+  const identity = wasm.upgrade_identity(before)
+  if (identity !== before) {
+    await store.write(IDENTITY_PATH, wasm.wrap_identity(identity, passphrase))
+  }
+  if (wasm.identity_needs_upgrade(identity)) {
+    throw new Error('The upgrade did not produce a post-quantum key')
+  }
+
+  const reencrypt = (sealed: Uint8Array) => wasm.reencrypt(sealed, identity)
+  let rewritten = 0
+  const unreadable: string[] = []
+  for (const path of await store.listFiles('')) {
+    // Not the key file, which is passphrase-wrapped by design; not git's own
+    // files, should the folder also be a repository.
+    if (!path.endsWith('.age') || path === IDENTITY_PATH || path.startsWith('.git/')) continue
+    const file = await store.read(path)
+    if (!file) continue
+    let sealed: Uint8Array | undefined
+    try {
+      sealed = reencrypt(file.bytes)
+    } catch {
+      unreadable.push(path)
+      continue
+    }
+    if (sealed) {
+      await store.write(path, sealed)
+      rewritten += 1
+    }
+  }
+  await rewriteElsewhere?.(reencrypt)
+
+  await store.delete(UPGRADE_MARKER)
+  return { identity, upgrade: { rewritten, unreadable: unreadable.sort(), pending: false } }
 }
 
 /**

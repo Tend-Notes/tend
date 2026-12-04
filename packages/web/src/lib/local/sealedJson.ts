@@ -6,7 +6,7 @@
 // honest reading: the block text of an unsaved draft, and the bytes of a write
 // still waiting to land. Storing those in the clear would undo the point of an
 // encrypted garden, so they are sealed the same way its note files are —
-// encrypted to the garden's X25519 recipient.
+// encrypted to the garden's post-quantum recipient.
 //
 // Two properties make this work without a passphrase in hand:
 //

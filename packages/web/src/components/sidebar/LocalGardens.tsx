@@ -18,7 +18,8 @@
 // Deleting someone's notes is never a side effect of tidying a list.
 
 import { useEffect, useState } from 'react'
-import { UnlockGardenDialog } from '../ui/UnlockGardenDialog'
+import { UnlockGardenFlow } from '../ui/UnlockGardenFlow'
+import { NO_UPGRADE, type UnlockOutcome } from '../../lib/gardenUnlock'
 import { useLocalGardenStore } from '../../stores/localGardenStore'
 
 /** A folder, for the badge beside a local garden's name. */
@@ -120,10 +121,21 @@ export function LocalGardens() {
     if (needsPassphrase) setUnlockId(id)
   }
 
-  const submitUnlock = async (entered: string) => {
-    if (!unlockId) return
-    const { needsPassphrase } = await open(unlockId, entered)
-    if (!needsPassphrase) setUnlockId(null)
+  // One attempt to open the garden being unlocked, in the shape the shared
+  // dialogs expect. The store reports a failure through its own `error`, which
+  // is read back here rather than from the render's copy: it was set during
+  // this very call.
+  const attemptUnlock = async (entered: string, upgrade: boolean): Promise<UnlockOutcome> => {
+    if (!unlockId) return { status: 'failed', message: 'No garden to unlock' }
+    const result = await open(unlockId, entered, upgrade)
+    if (result.needsUpgrade) return { status: 'upgrade-required' }
+    const failure = useLocalGardenStore.getState().error
+    if (result.needsPassphrase || failure) {
+      // Shown in the dialog, so not also in the list behind it.
+      clearError()
+      return { status: 'failed', message: failure ?? 'Could not open the garden' }
+    }
+    return { status: 'unlocked', upgrade: result.upgraded ?? NO_UPGRADE }
   }
 
   // A local garden has nothing to say until there is one, or something about
@@ -281,10 +293,10 @@ export function LocalGardens() {
       ))}
 
       {unlockId && (
-        <UnlockGardenDialog
-          error={error}
-          busy={busy}
-          onSubmit={(entered) => void submitUnlock(entered)}
+        <UnlockGardenFlow
+          local
+          attempt={attemptUnlock}
+          onUnlocked={() => setUnlockId(null)}
           onCancel={() => {
             setUnlockId(null)
             clearError()
