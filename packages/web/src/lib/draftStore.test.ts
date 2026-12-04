@@ -93,7 +93,7 @@ describe.skipIf(!built)('sealing a draft to the garden', () => {
     const { recipientOf, sealTo } = await import('./local/sealedJson')
 
     const recipient = await recipientOf(wasm.generate_identity())
-    expect(recipient.startsWith('age1')).toBe(true)
+    expect(recipient.startsWith('age1pq1')).toBe(true)
     await expect(sealTo(recipient, { a: 1 })).resolves.toBeInstanceOf(Uint8Array)
   })
 })

@@ -25,6 +25,8 @@ export function extract_tasks(page_json: string, content_type_json: string, date
 
 export function generate_identity(): string;
 
+export function identity_needs_upgrade(identity: string): boolean;
+
 export function identity_to_recipient(identity: string): string;
 
 export function instantiate_template(template_json: string, target_json: string): string;
@@ -32,6 +34,11 @@ export function instantiate_template(template_json: string, target_json: string)
 export function parse_markdown(content: string, name: string): string;
 
 export function qualify_name(content_type_json: string, bare_name: string, date?: string | null): string;
+
+/**
+ * `undefined` when the file is already post-quantum.
+ */
+export function reencrypt(encrypted: Uint8Array, identity: string): Uint8Array | undefined;
 
 export function serialize_page(page_json: string): string;
 
@@ -50,6 +57,8 @@ export function split_name(content_type_json: string, canonical: string): string
 export function strip_cursor_marker(content: string, track: boolean): string;
 
 export function unwrap_identity(wrapped: Uint8Array, passphrase: string): string;
+
+export function upgrade_identity(identity: string): string;
 
 export function validate_safe_name(name: string): void;
 
@@ -71,10 +80,12 @@ export interface InitOutput {
     readonly extract_tags: (a: number, b: number, c: number) => void;
     readonly extract_tasks: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
     readonly generate_identity: (a: number) => void;
+    readonly identity_needs_upgrade: (a: number, b: number, c: number) => void;
     readonly identity_to_recipient: (a: number, b: number, c: number) => void;
     readonly instantiate_template: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly parse_markdown: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly qualify_name: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
+    readonly reencrypt: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly serialize_page: (a: number, b: number, c: number) => void;
     readonly sheet_meta: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: bigint, j: bigint) => void;
     readonly sheet_ref: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
@@ -84,6 +95,7 @@ export interface InitOutput {
     readonly split_name: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly strip_cursor_marker: (a: number, b: number, c: number, d: number) => void;
     readonly unwrap_identity: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly upgrade_identity: (a: number, b: number, c: number) => void;
     readonly validate_safe_name: (a: number, b: number, c: number) => void;
     readonly wrap_identity: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly __wbindgen_export: (a: number) => void;

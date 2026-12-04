@@ -52,3 +52,5 @@ tend-storage = { path = "../tend-storage", features = ["fs"] }
 tokio = { workspace = true }
 tempfile = { workspace = true }
 uuid = { workspace = true }
+# To build files as gardens had them before the post-quantum upgrade.
+age = { workspace = true, features = ["legacy"] }

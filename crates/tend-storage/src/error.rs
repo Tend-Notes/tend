@@ -26,6 +26,11 @@ pub enum StorageError {
     #[error("Encryption error: {0}")]
     Encryption(String),
 
+    /// The passphrase is right, but the garden still has only its legacy
+    /// X25519 key. It must be upgraded to a post-quantum key before it opens.
+    #[error("Encryption upgrade required")]
+    UpgradeRequired,
+
     #[error("{0}")]
     Other(String),
 }

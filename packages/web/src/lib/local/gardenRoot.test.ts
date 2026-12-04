@@ -204,7 +204,7 @@ describe.skipIf(!wasmBuilt)('creating gardens', () => {
     })
 
     expect(garden.encrypted).toBe(true)
-    expect(identity).toMatch(/^AGE-SECRET-KEY-1/)
+    expect(identity).toMatch(/^AGE-SECRET-KEY-PQ-1/)
 
     // Both files present, and both are real age ciphertext.
     for (const path of ['.tend/encryption.verify', '.tend/identity.age']) {

@@ -65,7 +65,11 @@ notify = "8"
 notify-debouncer-full = "0.5"
 
 # Encryption
-age = "0.13"
+# Default features off: age's default `legacy` feature can *encrypt* to classic
+# X25519 recipients. Tend only ever needs to *decrypt* files written before the
+# post-quantum upgrade, which is `legacy-decrypt`. Tests that have to build such
+# old files turn `legacy` on as a dev-dependency.
+age = { version = "0.13", default-features = false, features = ["legacy-decrypt"] }
 
 # Configuration
 toml = "0.8"

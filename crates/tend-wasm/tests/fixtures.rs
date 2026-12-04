@@ -94,24 +94,56 @@ fn write_fixture_corpus() {
     );
 
     // --- encryption -----------------------------------------------------
-    let identity = tend_storage::encryption::generate_identity();
-    let identity_str = identity.to_string().expose_secret().to_string();
+    let keys = tend_storage::encryption::Keys::generate();
+    let identity_str = keys.to_text().expose_secret().to_string();
 
     std::fs::write(dir.join("identity.txt"), &identity_str).unwrap();
     std::fs::write(
         dir.join("identity.age"),
-        tend_storage::encryption::wrap_identity(&identity, passphrase).unwrap(),
+        tend_storage::encryption::wrap_identity(&keys, passphrase).unwrap(),
     )
     .unwrap();
     std::fs::write(
         dir.join("note.md.age"),
         tend_storage::encryption::encrypt_to_recipient(
             "server-encrypted note body",
-            &identity.to_public(),
+            &keys.recipient().unwrap(),
         )
         .unwrap(),
     )
     .unwrap();
+
+    // --- a garden from before the post-quantum upgrade --------------------
+    // One bare X25519 key in the key file and a note encrypted to it: what the
+    // browser's upgrade has to recognize, open, and rewrite. Tend no longer
+    // has code that produces these, so the fixture builds them with age itself.
+    #[allow(deprecated)]
+    {
+        let old = age::x25519::Identity::generate();
+        let old_str = old.to_string().expose_secret().to_string();
+        std::fs::write(dir.join("legacy-identity.txt"), &old_str).unwrap();
+        std::fs::write(
+            dir.join("legacy-identity.age"),
+            tend_storage::encrypt(&old_str, passphrase).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("legacy-note.md.age"),
+            age::encrypt(&old.to_public(), b"note from before the upgrade").unwrap(),
+        )
+        .unwrap();
+
+        let legacy = tend_storage::encryption::unwrap_identity(
+            &std::fs::read(dir.join("legacy-identity.age")).unwrap(),
+            passphrase,
+        )
+        .unwrap();
+        assert!(legacy.needs_upgrade());
+        assert_eq!(
+            legacy.decrypt(&std::fs::read(dir.join("legacy-note.md.age")).unwrap()).unwrap(),
+            "note from before the upgrade"
+        );
+    }
     std::fs::write(
         dir.join("encryption.verify"),
         tend_storage::encrypt("tend-encryption-verification", passphrase).unwrap(),
@@ -120,11 +152,7 @@ fn write_fixture_corpus() {
 
     // Each fixture is readable by the code that will read it for real.
     assert_eq!(
-        tend_storage::encryption::decrypt_with_identity(
-            &std::fs::read(dir.join("note.md.age")).unwrap(),
-            &identity
-        )
-        .unwrap(),
+        keys.decrypt(&std::fs::read(dir.join("note.md.age")).unwrap()).unwrap(),
         "server-encrypted note body"
     );
     assert_eq!(

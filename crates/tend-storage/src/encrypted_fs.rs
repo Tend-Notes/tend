@@ -16,11 +16,9 @@ use tend_core::{ContentType, Page, PageMeta};
 use tokio::sync::RwLock;
 use tracing::{debug, info};
 
-use age::x25519;
-
 use crate::encryption::{
-    decrypt, decrypt_with_identity, encrypt_to_recipient, generate_identity, unwrap_identity,
-    wrap_identity, EncryptionError,
+    decrypt, encrypt_to_recipient, reencrypt, unwrap_identity, wrap_identity, EncryptionError,
+    Keys, Recipient,
 };
 use crate::error::StorageError;
 use crate::fs::{
@@ -31,26 +29,68 @@ use crate::fs::{
 // extension; see `crate::paths`.
 use crate::paths::{sheet_meta, sheet_ref_meta, sheet_rel, sort_sheets, ENCRYPTED_EXT};
 
-/// On-disk location (under the garden) of the passphrase-wrapped X25519 identity.
+// Concept inventory for the key handling in this file:
+//   key file        `.tend/identity.age`: the garden's Keys, wrapped by the
+//                   passphrase. Read at every unlock.
+//   upgrade marker  `.tend/upgrade.pending`: present from the moment an
+//                   upgrade to a post-quantum key starts until every readable
+//                   file has been rewritten. It is what lets an interrupted
+//                   upgrade be noticed and finished.
+//   upgrade_keys    step one of an upgrade: add a post-quantum key to the key
+//                   file (keeping the legacy key for old copies of the notes).
+//   upgrade_files   step two: rewrite every file not yet encrypted to the
+//                   post-quantum key. Also what moves the oldest gardens off
+//                   passphrase-per-file encryption, as it always has.
+//   UpgradeReport   what upgrade_files did: how many files it rewrote and
+//                   which it could not read.
+
+/// On-disk location (under `.tend/`) of the passphrase-wrapped key file.
 const IDENTITY_FILE: &str = "identity.age";
+
+/// On-disk location (under `.tend/`) of the upgrade marker.
+const UPGRADE_MARKER: &str = "upgrade.pending";
+
+/// What [`EncryptedFileManager::upgrade_files`] did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct UpgradeReport {
+    /// Files re-encrypted to the post-quantum key.
+    pub rewritten: usize,
+    /// Files no key opens, as paths relative to the garden. Left untouched.
+    pub unreadable: Vec<String>,
+}
+
+/// Write `data` to `path` so a crash leaves either the old file or the new
+/// one, never half of each: write a sibling temp file, then rename over.
+fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        crate::fs::restrict_dir(parent);
+    }
+    // ".tmp" is gitignored in gardens, so a stray one is never backed up.
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, data)?;
+    crate::fs::restrict_file(&tmp);
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
 
 /// Manages encrypted file operations for a garden
 pub struct EncryptedFileManager {
     /// Root path of the garden
     root: PathBuf,
 
-    /// Passphrase (held in memory, zeroized on drop). Retained to unwrap the
-    /// identity and to read/migrate any legacy passphrase-scrypt files.
+    /// Passphrase (held in memory, zeroized on drop). Retained to read and
+    /// rewrite any files from the oldest, passphrase-per-file format.
     passphrase: SecretString,
 
-    /// Per-garden X25519 identity, unwrapped once at unlock. Note files are
-    /// encrypted/decrypted with this (no per-file scrypt). Held in memory only;
-    /// age's `Identity` zeroizes its secret on drop, so it is cleared on
+    /// The garden's keys, unwrapped once at unlock. Note files are decrypted
+    /// with these (no per-file scrypt). Held in memory only; age's identities
+    /// zeroize their secrets on drop, so they are cleared on
     /// lock/garden-switch/drop along with the manager (SEC-19).
-    identity: x25519::Identity,
+    keys: Keys,
 
-    /// Public recipient derived from `identity`, for encrypting note files.
-    recipient: x25519::Recipient,
+    /// Post-quantum recipient derived from `keys`, for encrypting note files.
+    recipient: Recipient,
 
     /// Lock for write operations
     write_lock: Arc<RwLock<()>>,
@@ -74,52 +114,62 @@ impl EncryptedFileManager {
 
         let passphrase = SecretString::from(passphrase);
 
-        // Load the garden's X25519 identity (unwrap with the passphrase —
-        // scrypt runs once here), or mint one on first unlock.
-        let identity = Self::load_or_create_identity(&root, passphrase.expose_secret())?;
-        let recipient = identity.to_public();
+        // Load the garden's keys (unwrap with the passphrase — scrypt runs
+        // once here), or mint them on first unlock.
+        let keys = Self::load_or_create_keys(&root, passphrase.expose_secret())?;
+        // A garden that has only its legacy X25519 key does not open: writing
+        // to it would mean encrypting to that key. The caller asks the user,
+        // runs `upgrade_keys`, and comes back.
+        let recipient = keys.recipient().ok_or(StorageError::UpgradeRequired)?;
 
         info!("Initialized encrypted garden at: {}", root.display());
 
         Ok(Self {
             root,
             passphrase,
-            identity,
+            keys,
             recipient,
             write_lock: Arc::new(RwLock::new(())),
             pending_writes: Arc::new(RwLock::new(HashSet::new())),
         })
     }
 
-    /// Load the garden's wrapped X25519 identity, or create and store one.
-    ///
-    /// The identity file is standard age-scrypt ciphertext wrapping the identity
-    /// secret; unwrapping it runs scrypt exactly once per unlock. When absent
-    /// (a fresh garden, or a legacy garden being migrated), a new identity is
-    /// generated and stored — but only after the passphrase is verified against
-    /// the existing `encryption.verify`, so a wrong passphrase can't mint a bad
-    /// identity.
-    fn load_or_create_identity(
-        root: &Path,
-        passphrase: &str,
-    ) -> Result<x25519::Identity, StorageError> {
+    /// Read and unwrap the garden's key file, or `None` when it has none yet.
+    /// A wrong passphrase is the error "Invalid passphrase".
+    fn load_keys(root: &Path, passphrase: &str) -> Result<Option<Keys>, StorageError> {
         let identity_path = root.join(".tend").join(IDENTITY_FILE);
+        if !identity_path.exists() {
+            return Ok(None);
+        }
+        let wrapped = std::fs::read(&identity_path)?;
+        // Unwrapping is also the passphrase check (scrypt runs once here).
+        unwrap_identity(&wrapped, passphrase).map(Some).map_err(|e| match e {
+            EncryptionError::WrongPassphrase => StorageError::Other("Invalid passphrase".to_string()),
+            other => StorageError::Other(format!("Failed to unwrap identity: {}", other)),
+        })
+    }
 
-        if identity_path.exists() {
-            let wrapped = std::fs::read(&identity_path)?;
-            // Unwrapping is also the passphrase check (scrypt runs once here).
-            return unwrap_identity(&wrapped, passphrase).map_err(|e| match e {
-                EncryptionError::WrongPassphrase => {
-                    StorageError::Other("Invalid passphrase".to_string())
-                }
-                other => StorageError::Other(format!("Failed to unwrap identity: {}", other)),
-            });
+    /// Wrap `keys` with the passphrase and store them as the garden's key file.
+    fn store_keys(root: &Path, keys: &Keys, passphrase: &str) -> Result<(), StorageError> {
+        let wrapped = wrap_identity(keys, passphrase)
+            .map_err(|e| StorageError::Other(format!("Failed to wrap identity: {}", e)))?;
+        write_atomic(&root.join(".tend").join(IDENTITY_FILE), &wrapped)?;
+        Ok(())
+    }
+
+    /// Load the garden's keys, or create and store them.
+    ///
+    /// The key file is standard age-scrypt ciphertext wrapping the keys;
+    /// unwrapping it runs scrypt exactly once per unlock. When absent (a fresh
+    /// garden, or one from before gardens had keys), a post-quantum key is
+    /// generated and stored — but only after the passphrase is verified against
+    /// the existing `encryption.verify`, so a wrong passphrase can't mint a key
+    /// no correct passphrase could ever unwrap.
+    fn load_or_create_keys(root: &Path, passphrase: &str) -> Result<Keys, StorageError> {
+        if let Some(keys) = Self::load_keys(root, passphrase)? {
+            return Ok(keys);
         }
 
-        // No identity yet. If a verification file exists (legacy or freshly
-        // created garden), the passphrase must decrypt it before we mint an
-        // identity — otherwise a wrong passphrase would write an identity that
-        // no correct passphrase could ever unwrap.
         let verify_path = root.join(".tend").join("encryption.verify");
         if verify_path.exists() {
             let verify = std::fs::read(&verify_path)?;
@@ -127,24 +177,51 @@ impl EncryptedFileManager {
                 .map_err(|_| StorageError::Other("Invalid passphrase".into()))?;
         }
 
-        let identity = generate_identity();
-        let wrapped = wrap_identity(&identity, passphrase)
-            .map_err(|e| StorageError::Other(format!("Failed to wrap identity: {}", e)))?;
-        if let Some(parent) = identity_path.parent() {
-            std::fs::create_dir_all(parent)?;
-            crate::fs::restrict_dir(parent);
-        }
-        std::fs::write(&identity_path, wrapped)?;
-        crate::fs::restrict_file(&identity_path);
-        info!("Minted X25519 identity for encrypted garden: {}", root.display());
+        let keys = Keys::generate();
+        Self::store_keys(root, &keys, passphrase)?;
+        info!("Minted post-quantum key for encrypted garden: {}", root.display());
 
-        Ok(identity)
+        Ok(keys)
     }
 
-    /// Decrypt a note file, preferring the fast X25519 identity and falling back
-    /// to the legacy passphrase-scrypt path for files not yet migrated.
+    /// Step one of upgrading a garden from its legacy X25519 key: add a
+    /// post-quantum key to the key file, keeping the legacy key so files not
+    /// yet rewritten — and old copies of them — stay readable.
+    ///
+    /// Returns whether anything changed; a garden that already has a
+    /// post-quantum key is left exactly as it is. After this the garden opens
+    /// with [`EncryptedFileManager::new`], and [`Self::upgrade_files`] does the
+    /// rest. A wrong passphrase is the error "Invalid passphrase" and writes
+    /// nothing.
+    ///
+    /// The marker goes down *before* the key file: a crash between the two then
+    /// leaves a garden that still asks to be upgraded, never one that looks
+    /// finished while its files are still encrypted to the old key.
+    pub fn upgrade_keys(root: impl AsRef<Path>, passphrase: &str) -> Result<bool, StorageError> {
+        let root = root.as_ref();
+        let Some(keys) = Self::load_keys(root, passphrase)? else {
+            return Ok(false);
+        };
+        if !keys.needs_upgrade() {
+            return Ok(false);
+        }
+        write_atomic(&root.join(".tend").join(UPGRADE_MARKER), b"")?;
+        let upgraded = keys.upgraded();
+        assert!(!upgraded.needs_upgrade(), "an upgrade must yield a post-quantum key");
+        Self::store_keys(root, &upgraded, passphrase)?;
+        info!("Added post-quantum key to encrypted garden: {}", root.display());
+        Ok(true)
+    }
+
+    /// True when an upgrade was started on this garden and has not finished.
+    pub fn upgrade_pending(root: impl AsRef<Path>) -> bool {
+        root.as_ref().join(".tend").join(UPGRADE_MARKER).exists()
+    }
+
+    /// Decrypt a note file with the garden's keys, falling back to the
+    /// passphrase for files from the oldest, passphrase-per-file format.
     fn decrypt_file(&self, encrypted: &[u8]) -> Result<String, StorageError> {
-        match decrypt_with_identity(encrypted, &self.identity) {
+        match self.keys.decrypt(encrypted) {
             Ok(content) => Ok(content),
             Err(_) => decrypt(encrypted, self.passphrase.expose_secret()).map_err(|e| match e {
                 EncryptionError::WrongPassphrase => {
@@ -155,16 +232,29 @@ impl EncryptedFileManager {
         }
     }
 
-    /// Re-encrypt any legacy passphrase-scrypt note files to the garden's
-    /// X25519 identity (eager migration). Runs once, right after unlock; after
-    /// it every file decrypts without scrypt. Returns the number migrated.
+    /// Re-encrypt every file in the garden that is not yet encrypted to the
+    /// post-quantum key: files encrypted to the legacy X25519 key, and files
+    /// from the oldest format, encrypted straight to the passphrase. Runs right
+    /// after unlock.
     ///
-    /// Idempotent: files already encrypted to the identity are skipped, so this
-    /// is a cheap no-op on an already-migrated garden.
-    pub async fn migrate_to_identity(&self) -> Result<usize, StorageError> {
+    /// Idempotent and resumable: a file already post-quantum is recognized from
+    /// its header and skipped without decrypting, so this is cheap on an
+    /// up-to-date garden and simply carries on after an interruption. Each file
+    /// is replaced by temp file + rename, so a crash never leaves half a file.
+    ///
+    /// A file no key opens is left untouched and listed in the report; it does
+    /// not stop the pass. When the pass completes, the upgrade marker (if any)
+    /// is removed. An I/O error aborts the pass and leaves the marker.
+    ///
+    /// Cost: O(total bytes of `.age` files) time, one file in memory at a time.
+    /// No scrypt runs except for files of the oldest format, so a garden of
+    /// thousands of notes takes seconds; a tree walk is all an upgraded garden
+    /// pays.
+    pub async fn upgrade_files(&self) -> Result<UpgradeReport, StorageError> {
         let _guard = self.write_lock.write().await;
-        let mut migrated = 0usize;
-        let mut dirs = vec![self.root.join("pages"), self.root.join("journals")];
+        let mut report = UpgradeReport::default();
+        let key_file = self.root.join(".tend").join(IDENTITY_FILE);
+        let mut dirs = vec![self.root.clone()];
 
         while let Some(dir) = dirs.pop() {
             let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
@@ -172,48 +262,59 @@ impl EncryptedFileManager {
             };
             while let Some(entry) = entries.next_entry().await? {
                 let path = entry.path();
-                if path.is_dir() {
-                    dirs.push(path);
+                // `file_type` does not follow symlinks, so a planted link can
+                // neither lead the walk out of the garden nor be rewritten.
+                let kind = entry.file_type().await?;
+                if kind.is_dir() {
+                    if entry.file_name() != ".git" {
+                        dirs.push(path);
+                    }
                     continue;
                 }
-                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                // The key file is passphrase-wrapped by design and must never
+                // be "upgraded" into a file only its own contents could open.
+                if !kind.is_file() || path == key_file {
                     continue;
-                };
-                if !name.ends_with(ENCRYPTED_EXT) {
+                }
+                if path.extension().and_then(|s| s.to_str()) != Some("age") {
                     continue;
                 }
                 let data = tokio::fs::read(&path).await?;
-                // Already identity-encrypted -> nothing to do.
-                if decrypt_with_identity(&data, &self.identity).is_ok() {
-                    continue;
-                }
-                // Legacy scrypt file: decrypt with the passphrase (one scrypt,
-                // one time) and re-encrypt to the identity.
-                let content = match decrypt(&data, self.passphrase.expose_secret()) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        debug!("Skipping unreadable file during migration {}: {}", path.display(), e);
-                        continue;
+                let passphrase = Some(self.passphrase.expose_secret());
+                match reencrypt(&data, &self.keys, passphrase) {
+                    Ok(None) => {}
+                    Ok(Some(sealed)) => {
+                        let tmp = path.with_extension("tmp");
+                        tokio::fs::write(&tmp, &sealed).await?;
+                        tokio::fs::rename(&tmp, &path).await?;
+                        crate::fs::restrict_file(&path);
+                        report.rewritten += 1;
                     }
-                };
-                let reencrypted = encrypt_to_recipient(&content, &self.recipient)
-                    .map_err(|e| StorageError::Other(format!("Re-encryption failed: {}", e)))?;
-                let tmp = path.with_extension("migrating");
-                tokio::fs::write(&tmp, &reencrypted).await?;
-                tokio::fs::rename(&tmp, &path).await?;
-                crate::fs::restrict_file(&path);
-                migrated += 1;
+                    Err(e) => {
+                        debug!("Leaving unreadable file during upgrade {}: {}", path.display(), e);
+                        let rel = path.strip_prefix(&self.root).unwrap_or(&path);
+                        report.unreadable.push(rel.to_string_lossy().into_owned());
+                    }
+                }
             }
         }
 
-        if migrated > 0 {
+        // Every readable file is post-quantum now, so the upgrade is finished.
+        match tokio::fs::remove_file(self.root.join(".tend").join(UPGRADE_MARKER)).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        report.unreadable.sort();
+
+        if report.rewritten > 0 || !report.unreadable.is_empty() {
             info!(
-                "Migrated {} legacy file(s) to X25519 identity in {}",
-                migrated,
-                self.root.display()
+                "Re-encrypted {} file(s) to the post-quantum key in {} ({} unreadable)",
+                report.rewritten,
+                self.root.display(),
+                report.unreadable.len()
             );
         }
-        Ok(migrated)
+        Ok(report)
     }
 
     /// Verify the passphrase is correct by decrypting the verification file
@@ -297,7 +398,7 @@ impl EncryptedFileManager {
         let _guard = self.write_lock.read().await;
 
         let content = serialize_page(page);
-        // Encrypt to the garden's X25519 recipient (no per-file scrypt).
+        // Encrypt to the garden's post-quantum recipient (no per-file scrypt).
         let encrypted = encrypt_to_recipient(&content, &self.recipient)
             .map_err(|e| StorageError::Other(format!("Encryption failed: {}", e)))?;
 
@@ -750,7 +851,7 @@ impl EncryptedFileManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encryption::encrypt;
+    use crate::encryption::{encrypt, is_post_quantum};
     use crate::names::encode_filename;
     use tempfile::TempDir;
 
@@ -817,18 +918,220 @@ mod tests {
         let legacy_path = temp.path().join("pages").join(fname);
         std::fs::write(&legacy_path, encrypt(&serialize_page(&page), passphrase).unwrap()).unwrap();
 
-        // Constructing mints an identity; migration re-encrypts the legacy file.
+        // Constructing mints a key; the pass re-encrypts the legacy file. This
+        // format never had an X25519 key, so nothing asks for an upgrade.
         let efm = EncryptedFileManager::new(temp.path(), passphrase.to_string()).unwrap();
-        assert_eq!(efm.migrate_to_identity().await.unwrap(), 1);
-        assert_eq!(efm.migrate_to_identity().await.unwrap(), 0, "idempotent");
+        assert_eq!(efm.upgrade_files().await.unwrap().rewritten, 1);
+        assert_eq!(efm.upgrade_files().await.unwrap(), UpgradeReport::default(), "idempotent");
 
-        // Content is preserved and the file is now X25519 (identity-decryptable).
+        // Content is preserved and the file is now post-quantum.
         let read = efm.read_page("Legacy Page").await.unwrap();
         assert_eq!(read.blocks.len(), 1);
         let data = std::fs::read(&legacy_path).unwrap();
-        assert!(decrypt_with_identity(&data, &efm.identity).is_ok());
+        assert!(is_post_quantum(&data));
+        assert!(efm.keys.decrypt(&data).is_ok());
         // ...and no longer the passphrase-scrypt format.
         assert!(decrypt(&data, passphrase).is_err());
+    }
+
+    const PASS: &str = "test-passphrase";
+
+    /// A garden as every encrypted garden was before the upgrade: a verify
+    /// file, a key file wrapping one bare X25519 key, and files encrypted to
+    /// that key at each given garden-relative path. Returns the X25519 key.
+    #[allow(deprecated)]
+    fn legacy_garden(files: &[(&str, &str)]) -> (TempDir, age::x25519::Identity) {
+        let temp = TempDir::new().unwrap();
+        let tend = temp.path().join(".tend");
+        std::fs::create_dir_all(&tend).unwrap();
+        std::fs::write(
+            tend.join("encryption.verify"),
+            encrypt("tend-encryption-verification", PASS).unwrap(),
+        )
+        .unwrap();
+        let old = age::x25519::Identity::generate();
+        std::fs::write(
+            tend.join(IDENTITY_FILE),
+            encrypt(old.to_string().expose_secret(), PASS).unwrap(),
+        )
+        .unwrap();
+        for (rel, content) in files {
+            let path = temp.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, age::encrypt(&old.to_public(), content.as_bytes()).unwrap()).unwrap();
+        }
+        (temp, old)
+    }
+
+    /// The serialized form of a one-block page, for planting in a garden.
+    fn page_text(name: &str, block: &str) -> String {
+        let mut page = Page::new(name);
+        page.add_block(tend_core::Block::new(block));
+        serialize_page(&page)
+    }
+
+    fn marker(root: &Path) -> PathBuf {
+        root.join(".tend").join(UPGRADE_MARKER)
+    }
+
+    fn key_file(root: &Path) -> Vec<u8> {
+        std::fs::read(root.join(".tend").join(IDENTITY_FILE)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_legacy_garden_does_not_open_until_its_keys_are_upgraded() {
+        let (temp, _old) = legacy_garden(&[]);
+        let before = key_file(temp.path());
+
+        // The right passphrase is not enough: the garden asks for the upgrade.
+        assert!(matches!(
+            EncryptedFileManager::new(temp.path(), PASS.to_string()),
+            Err(StorageError::UpgradeRequired)
+        ));
+        // A wrong passphrase is still reported as that, and nothing is written.
+        let wrong = EncryptedFileManager::new(temp.path(), "wrong".to_string());
+        assert!(matches!(wrong, Err(StorageError::Other(m)) if m == "Invalid passphrase"));
+        let wrong = EncryptedFileManager::upgrade_keys(temp.path(), "wrong");
+        assert!(matches!(wrong, Err(StorageError::Other(m)) if m == "Invalid passphrase"));
+        assert_eq!(key_file(temp.path()), before);
+        assert!(!marker(temp.path()).exists());
+
+        // Upgrading adds a key and plants the marker; doing it again is a no-op.
+        assert!(EncryptedFileManager::upgrade_keys(temp.path(), PASS).unwrap());
+        assert!(EncryptedFileManager::upgrade_pending(temp.path()));
+        let after = key_file(temp.path());
+        assert!(!EncryptedFileManager::upgrade_keys(temp.path(), PASS).unwrap());
+        assert_eq!(key_file(temp.path()), after);
+
+        // Both keys are in the key file, the old one kept for old copies.
+        let keys = unwrap_identity(&after, PASS).unwrap();
+        assert!(!keys.needs_upgrade());
+        assert_eq!(keys.to_text().expose_secret().lines().count(), 2);
+
+        assert!(EncryptedFileManager::new(temp.path(), PASS.to_string()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn upgrade_keys_leaves_other_gardens_alone() {
+        // Degenerate cases: no key file at all, and a garden already upgraded.
+        let empty = TempDir::new().unwrap();
+        assert!(!EncryptedFileManager::upgrade_keys(empty.path(), PASS).unwrap());
+        assert!(!empty.path().join(".tend").exists());
+
+        let (temp, _efm) = setup().await;
+        let before = key_file(temp.path());
+        assert!(!EncryptedFileManager::upgrade_keys(temp.path(), PASS).unwrap());
+        assert_eq!(key_file(temp.path()), before);
+        assert!(!EncryptedFileManager::upgrade_pending(temp.path()));
+    }
+
+    #[tokio::test]
+    async fn upgrade_files_rewrites_every_legacy_file_wherever_it_lives() {
+        let page = format!("pages/{}.{}", encode_filename("Old Page"), ENCRYPTED_EXT);
+        let files = [
+            (page.as_str(), page_text("Old Page", "old secret")),
+            ("journals/2025/2025_01_20.md.age", page_text("j", "old journal")),
+            ("notes/Deep/Nested/Note.md.age", page_text("n", "nested")),
+            (".tend/templates/t1.md.age", "template body".to_string()),
+            (".tend/prefs.json.age", "{\"a\":1}".to_string()),
+        ];
+        let planted: Vec<(&str, &str)> = files.iter().map(|(p, c)| (*p, c.as_str())).collect();
+        let (temp, _old) = legacy_garden(&planted);
+        // Things the pass must not touch: git's own files, and a plain file.
+        std::fs::create_dir_all(temp.path().join(".git")).unwrap();
+        std::fs::write(temp.path().join(".git/packed.age"), b"git's business").unwrap();
+        std::fs::write(temp.path().join("pages/plain.md"), b"- plain").unwrap();
+
+        EncryptedFileManager::upgrade_keys(temp.path(), PASS).unwrap();
+        let wrapped = key_file(temp.path());
+        let efm = EncryptedFileManager::new(temp.path(), PASS.to_string()).unwrap();
+
+        let report = efm.upgrade_files().await.unwrap();
+        assert_eq!(report, UpgradeReport { rewritten: files.len(), unreadable: vec![] });
+        assert!(!marker(temp.path()).exists(), "a finished upgrade clears its marker");
+
+        // Every file is post-quantum and says what it said before.
+        for (rel, content) in &files {
+            let data = std::fs::read(temp.path().join(rel)).unwrap();
+            assert!(is_post_quantum(&data), "{rel}");
+            assert_eq!(&efm.keys.decrypt(&data).unwrap(), content, "{rel}");
+        }
+        assert_eq!(efm.read_page("Old Page").await.unwrap().blocks.len(), 1);
+        // The key file was not mistaken for a note, and nothing else moved.
+        assert_eq!(key_file(temp.path()), wrapped);
+        assert_eq!(std::fs::read(temp.path().join(".git/packed.age")).unwrap(), b"git's business");
+        assert_eq!(std::fs::read(temp.path().join("pages/plain.md")).unwrap(), b"- plain");
+
+        assert_eq!(efm.upgrade_files().await.unwrap(), UpgradeReport::default(), "idempotent");
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_upgrade_is_finished_by_the_next_pass() {
+        let files = [("pages/A.md.age", "a"), ("pages/B.md.age", "b"), ("pages/C.md.age", "c")];
+        let (temp, _old) = legacy_garden(&files);
+        EncryptedFileManager::upgrade_keys(temp.path(), PASS).unwrap();
+
+        // The state a crash part-way through leaves behind: the marker, one
+        // file already rewritten, and a stray temp file from the one in flight.
+        let efm = EncryptedFileManager::new(temp.path(), PASS.to_string()).unwrap();
+        let a = temp.path().join("pages/A.md.age");
+        let sealed = reencrypt(&std::fs::read(&a).unwrap(), &efm.keys, None).unwrap().unwrap();
+        std::fs::write(&a, sealed).unwrap();
+        std::fs::write(temp.path().join("pages/B.md.tmp"), b"half a file").unwrap();
+        drop(efm);
+        assert!(EncryptedFileManager::upgrade_pending(temp.path()));
+
+        // Unlocking again needs no second key upgrade, and the pass picks up
+        // exactly the files that were left.
+        assert!(!EncryptedFileManager::upgrade_keys(temp.path(), PASS).unwrap());
+        let efm = EncryptedFileManager::new(temp.path(), PASS.to_string()).unwrap();
+        assert_eq!(efm.upgrade_files().await.unwrap().rewritten, 2);
+        assert!(!EncryptedFileManager::upgrade_pending(temp.path()));
+        for (rel, content) in &files {
+            let data = std::fs::read(temp.path().join(rel)).unwrap();
+            assert_eq!(&efm.keys.decrypt(&data).unwrap(), content, "{rel}");
+        }
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn upgrade_files_reports_what_it_cannot_read_and_carries_on() {
+        let (temp, _old) = legacy_garden(&[("pages/Good.md.age", "good")]);
+        // Not ciphertext at all, and a file encrypted to somebody else's key.
+        std::fs::write(temp.path().join("pages/Junk.md.age"), b"not-real-ciphertext").unwrap();
+        let stranger = age::x25519::Identity::generate().to_public();
+        std::fs::write(
+            temp.path().join("pages/Theirs.md.age"),
+            age::encrypt(&stranger, b"theirs").unwrap(),
+        )
+        .unwrap();
+        // A symlink is never followed or rewritten, whatever it is named.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            temp.path().join("pages/Good.md.age"),
+            temp.path().join("pages/Link.md.age"),
+        )
+        .unwrap();
+
+        EncryptedFileManager::upgrade_keys(temp.path(), PASS).unwrap();
+        let efm = EncryptedFileManager::new(temp.path(), PASS.to_string()).unwrap();
+        let report = efm.upgrade_files().await.unwrap();
+
+        assert_eq!(
+            report,
+            UpgradeReport {
+                rewritten: 1,
+                unreadable: vec!["pages/Junk.md.age".into(), "pages/Theirs.md.age".into()],
+            }
+        );
+        assert_eq!(
+            std::fs::read(temp.path().join("pages/Junk.md.age")).unwrap(),
+            b"not-real-ciphertext",
+            "an unreadable file is left exactly as it was"
+        );
+        // Unreadable files cannot be upgraded by trying again, so they do not
+        // hold the garden in the "upgrade pending" state.
+        assert!(!EncryptedFileManager::upgrade_pending(temp.path()));
     }
 
     #[tokio::test]

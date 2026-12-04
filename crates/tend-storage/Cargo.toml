@@ -27,3 +27,5 @@ anyhow = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+# To build files as gardens had them before the post-quantum upgrade.
+age = { workspace = true, features = ["legacy"] }

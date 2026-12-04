@@ -17,7 +17,7 @@
 use std::str::FromStr;
 
 use tend_core::Page;
-use tend_storage::encryption::{Identity, Recipient};
+use tend_storage::encryption::{Keys, Recipient};
 use wasm_bindgen::prelude::*;
 
 // `expose_secret` is how age hands back a key's string form.
@@ -362,51 +362,144 @@ pub fn validate_safe_name_impl(name: &str) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 // Encryption
 //
-// The garden's scheme, unchanged from the server: one random X25519 identity
-// per garden, its secret wrapped once behind the passphrase with age-scrypt
-// (`.tend/identity.age`), and note files encrypted to the X25519 recipient so
-// no per-file KDF runs. Keys cross this boundary as their standard age strings
-// ("AGE-SECRET-KEY-1…" / "age1…"), which is also how they sit on disk.
+// The garden's scheme, unchanged from the server: one random post-quantum key
+// per garden (age `mlkem768x25519`), wrapped once behind the passphrase with
+// age-scrypt (`.tend/identity.age`), and note files encrypted to its recipient
+// so no per-file KDF runs.
+//
+// What crosses this boundary as an "identity" is the garden's key file text:
+// one standard age secret key per line, which is also how it sits on disk
+// inside the wrapping. A garden has a post-quantum key
+// ("AGE-SECRET-KEY-PQ-1…"), and one that was upgraded keeps its old X25519 key
+// ("AGE-SECRET-KEY-1…") on a second line, for decrypting only. A garden with
+// only the old key needs upgrading before anything is written to it. The
+// recipient ("age1pq1…") is always the post-quantum one.
 // ---------------------------------------------------------------------------
 
-/// Mint a fresh per-garden identity. Returns its secret-key string.
+/// Mint fresh keys for a new garden. Returns the key file text.
+///
+/// ```
+/// let identity = tend_wasm::generate_identity_impl();
+/// assert!(identity.starts_with("AGE-SECRET-KEY-PQ-1"));
+/// assert!(!tend_wasm::identity_needs_upgrade_impl(&identity).unwrap());
+/// ```
 pub fn generate_identity_impl() -> String {
-    tend_storage::encryption::generate_identity()
-        .to_string()
-        .expose_secret()
-        .to_string()
+    key_text(&Keys::generate())
 }
 
-/// The public recipient ("age1…") for an identity secret key.
+/// The public recipient ("age1pq1…") note files are encrypted to. Fails for a
+/// garden that has only its legacy key: that one must be upgraded first.
+///
+/// ```
+/// let identity = tend_wasm::generate_identity_impl();
+/// let recipient = tend_wasm::identity_to_recipient_impl(&identity).unwrap();
+/// assert!(recipient.starts_with("age1pq1"));
+///
+/// // Edge case: text that holds no key.
+/// assert!(tend_wasm::identity_to_recipient_impl("").is_err());
+/// ```
 pub fn identity_to_recipient_impl(identity: &str) -> Result<String, String> {
-    Ok(parse_identity(identity)?.to_public().to_string())
+    parse_identity(identity)?
+        .recipient()
+        .map(|r| r.to_string())
+        .ok_or_else(|| NEEDS_UPGRADE.to_string())
 }
 
-/// Wrap an identity secret behind the passphrase — scrypt runs once, here.
+/// True when the garden has only its legacy X25519 key and must be upgraded.
+///
+/// ```
+/// let identity = tend_wasm::generate_identity_impl();
+/// assert!(!tend_wasm::identity_needs_upgrade_impl(&identity).unwrap());
+///
+/// // Edge case: text that holds no key is an error, not "no upgrade needed".
+/// assert!(tend_wasm::identity_needs_upgrade_impl("not a key").is_err());
+/// ```
+pub fn identity_needs_upgrade_impl(identity: &str) -> Result<bool, String> {
+    Ok(parse_identity(identity)?.needs_upgrade())
+}
+
+/// The key file text with a post-quantum key added, the legacy key kept on the
+/// second line. Text that already has a post-quantum key comes back unchanged,
+/// so an interrupted upgrade can be re-run.
+///
+/// ```
+/// let identity = tend_wasm::generate_identity_impl();
+/// assert_eq!(tend_wasm::upgrade_identity_impl(&identity).unwrap(), identity);
+/// ```
+pub fn upgrade_identity_impl(identity: &str) -> Result<String, String> {
+    Ok(key_text(&parse_identity(identity)?.upgraded()))
+}
+
+/// Wrap the keys behind the passphrase — scrypt runs once, here.
 /// The result is what belongs at `.tend/identity.age`.
+///
+/// ```
+/// let identity = tend_wasm::generate_identity_impl();
+/// let wrapped = tend_wasm::wrap_identity_impl(&identity, "pass").unwrap();
+/// assert_eq!(tend_wasm::unwrap_identity_impl(&wrapped, "pass").unwrap(), identity);
+/// ```
 pub fn wrap_identity_impl(identity: &str, passphrase: &str) -> Result<Vec<u8>, String> {
     tend_storage::encryption::wrap_identity(&parse_identity(identity)?, passphrase)
         .map_err(|e| e.to_string())
 }
 
-/// Unwrap a stored identity. A wrong passphrase fails here, which is also how
+/// Unwrap stored keys. A wrong passphrase fails here, which is also how
 /// unlock checks the passphrase.
+///
+/// ```
+/// let identity = tend_wasm::generate_identity_impl();
+/// let wrapped = tend_wasm::wrap_identity_impl(&identity, "right").unwrap();
+/// assert!(tend_wasm::unwrap_identity_impl(&wrapped, "wrong").is_err());
+/// ```
 pub fn unwrap_identity_impl(wrapped: &[u8], passphrase: &str) -> Result<String, String> {
     tend_storage::encryption::unwrap_identity(wrapped, passphrase)
-        .map(|id| id.to_string().expose_secret().to_string())
+        .map(|keys| key_text(&keys))
         .map_err(|e| e.to_string())
 }
 
 /// Encrypt note content to the garden's recipient. No per-file KDF.
+///
+/// ```
+/// let identity = tend_wasm::generate_identity_impl();
+/// let recipient = tend_wasm::identity_to_recipient_impl(&identity).unwrap();
+/// let sealed = tend_wasm::encrypt_to_recipient_impl("hello", &recipient).unwrap();
+/// assert_eq!(tend_wasm::decrypt_with_identity_impl(&sealed, &identity).unwrap(), "hello");
+///
+/// // Edge case: a legacy X25519 recipient is refused, never encrypted to.
+/// assert!(tend_wasm::encrypt_to_recipient_impl("hello", "age1qqqq").is_err());
+/// ```
 pub fn encrypt_to_recipient_impl(content: &str, recipient: &str) -> Result<Vec<u8>, String> {
     let recipient = Recipient::from_str(recipient).map_err(|e| format!("bad recipient: {e}"))?;
     tend_storage::encryption::encrypt_to_recipient(content, &recipient)
         .map_err(|e| e.to_string())
 }
 
-/// Decrypt note content with the garden's identity.
+/// Decrypt note content with whichever of the garden's keys it was encrypted to.
+///
+/// ```
+/// let identity = tend_wasm::generate_identity_impl();
+/// // Edge case: bytes that are not an age file.
+/// assert!(tend_wasm::decrypt_with_identity_impl(b"- plain", &identity).is_err());
+/// ```
 pub fn decrypt_with_identity_impl(encrypted: &[u8], identity: &str) -> Result<String, String> {
-    tend_storage::encryption::decrypt_with_identity(encrypted, &parse_identity(identity)?)
+    parse_identity(identity)?.decrypt(encrypted).map_err(|e| e.to_string())
+}
+
+/// Re-encrypt one file to the garden's post-quantum key: `None` when it
+/// already is, the new bytes otherwise, an error when no key opens it. The
+/// per-file step of an upgrade, the same one the server runs.
+///
+/// ```
+/// let identity = tend_wasm::generate_identity_impl();
+/// let recipient = tend_wasm::identity_to_recipient_impl(&identity).unwrap();
+/// let sealed = tend_wasm::encrypt_to_recipient_impl("hello", &recipient).unwrap();
+/// assert_eq!(tend_wasm::reencrypt_impl(&sealed, &identity).unwrap(), None);
+///
+/// // Edge case: a file no key opens.
+/// assert!(tend_wasm::reencrypt_impl(b"junk", &identity).is_err());
+/// ```
+pub fn reencrypt_impl(encrypted: &[u8], identity: &str) -> Result<Option<Vec<u8>>, String> {
+    tend_storage::encryption::reencrypt(encrypted, &parse_identity(identity)?, None)
         .map_err(|e| e.to_string())
 }
 
@@ -420,8 +513,19 @@ pub fn decrypt_scrypt_impl(encrypted: &[u8], passphrase: &str) -> Result<String,
     tend_storage::decrypt(encrypted, passphrase).map_err(|e| e.to_string())
 }
 
-fn parse_identity(identity: &str) -> Result<Identity, String> {
-    Identity::from_str(identity.trim()).map_err(|e| format!("bad identity key: {e}"))
+/// What a caller is told when it tries to write to a garden that has only its
+/// legacy key. The web client shows this, so it is written for a person.
+const NEEDS_UPGRADE: &str = "this garden's encryption must be upgraded before it can be written to";
+
+/// The key file text as it crosses to JS: no trailing newline, so a garden
+/// with one key is exactly that key's string, as it was before gardens could
+/// hold two.
+fn key_text(keys: &Keys) -> String {
+    keys.to_text().expose_secret().trim_end().to_string()
+}
+
+fn parse_identity(identity: &str) -> Result<Keys, String> {
+    Keys::parse(identity).map_err(|e| format!("bad identity key: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -565,6 +669,22 @@ pub fn generate_identity() -> String {
 #[wasm_bindgen]
 pub fn identity_to_recipient(identity: &str) -> Result<String, JsError> {
     identity_to_recipient_impl(identity).map_err(|e| JsError::new(&e))
+}
+
+#[wasm_bindgen]
+pub fn identity_needs_upgrade(identity: &str) -> Result<bool, JsError> {
+    identity_needs_upgrade_impl(identity).map_err(|e| JsError::new(&e))
+}
+
+#[wasm_bindgen]
+pub fn upgrade_identity(identity: &str) -> Result<String, JsError> {
+    upgrade_identity_impl(identity).map_err(|e| JsError::new(&e))
+}
+
+/// `undefined` when the file is already post-quantum.
+#[wasm_bindgen]
+pub fn reencrypt(encrypted: &[u8], identity: &str) -> Result<Option<Vec<u8>>, JsError> {
+    reencrypt_impl(encrypted, identity).map_err(|e| JsError::new(&e))
 }
 
 #[wasm_bindgen]

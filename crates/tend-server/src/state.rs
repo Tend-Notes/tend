@@ -320,16 +320,23 @@ impl GardenState {
         git_config: &GitConfig,
         search_config: SearchConfig,
     ) -> anyhow::Result<Self> {
-        // Constructing the manager unwraps the garden's X25519 identity with the
+        // Constructing the manager unwraps the garden's keys with the
         // passphrase (scrypt runs once here); a wrong passphrase fails with an
         // "Invalid passphrase" error, so no separate verify step is needed.
         let file_manager = EncryptedFileManager::new(&data_dir, passphrase)?;
 
-        // Eager migration (SEC-25 Part B): re-encrypt any legacy
-        // passphrase-scrypt files to the identity so future reads run no scrypt.
-        // One-time; a no-op once the garden is migrated.
-        if let Err(e) = file_manager.migrate_to_identity().await {
-            tracing::warn!("Encrypted garden identity migration incomplete: {}", e);
+        // Eager pass (SEC-25 Part B): re-encrypt any file not yet encrypted to
+        // the post-quantum key — files from the oldest, passphrase-per-file
+        // format, and what an interrupted upgrade left behind — so every read
+        // runs without scrypt. A tree walk once the garden is up to date.
+        match file_manager.upgrade_files().await {
+            Ok(report) if !report.unreadable.is_empty() => tracing::warn!(
+                "Encrypted garden has {} file(s) no key opens: {:?}",
+                report.unreadable.len(),
+                report.unreadable
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("Encrypted garden re-encryption incomplete: {}", e),
         }
 
         Self::new_with_file_manager(

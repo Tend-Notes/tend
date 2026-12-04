@@ -36,13 +36,14 @@
 
 use std::str::FromStr;
 
+use age::pq::Identity as PqIdentity;
 use age::secrecy::{ExposeSecret, SecretString};
-use age::x25519;
+use age::x25519::Identity as LegacyIdentity;
 
-// Re-exported because the public signatures below name these types: without
+// Re-exported because the public signatures below name this type: without
 // this, a downstream crate cannot call `encrypt_to_recipient` without taking
 // its own dependency on `age` and risking a version mismatch.
-pub use age::x25519::{Identity, Recipient};
+pub use age::pq::Recipient;
 use thiserror::Error;
 use tracing::debug;
 
@@ -119,9 +120,6 @@ pub fn decrypt(encrypted: &[u8], passphrase: &str) -> Result<String, EncryptionE
 //   is_post_quantum looks at a ciphertext's header to say which kind of key it
 //                   was encrypted to, without decrypting it.
 // ============================================================================
-
-pub use age::pq::{Identity as PqIdentity, Recipient as PqRecipient};
-pub use age::x25519::Identity as LegacyIdentity;
 
 /// The stanza tag age writes in the header of a file encrypted to a
 /// post-quantum recipient.
@@ -238,7 +236,7 @@ impl Keys {
     /// let recipient = Keys::generate().recipient().unwrap();
     /// assert!(recipient.to_string().starts_with("age1pq1"));
     /// ```
-    pub fn recipient(&self) -> Option<PqRecipient> {
+    pub fn recipient(&self) -> Option<Recipient> {
         self.identity.as_ref().map(PqIdentity::to_public)
     }
 
@@ -323,63 +321,107 @@ pub fn is_post_quantum(data: &[u8]) -> bool {
 }
 
 // ============================================================================
-// Per-garden X25519 identity (SEC-25 Part B)
+// Encrypting to a garden's keys (SEC-25 Part B, post-quantum since age 0.13)
 //
 // Passphrase-scrypt encryption re-runs the scrypt KDF (~1-2s) on *every* file,
-// because age generates a fresh salt per file. To make unlock and reads fast we
-// give each garden a random X25519 identity, wrap its secret key *once* behind
-// the passphrase (scrypt runs a single time), and encrypt note files to that
-// identity — X25519 has no per-file KDF. The wrapped identity is standard age
-// ciphertext, and the note files are standard age X25519 files, so both remain
-// decryptable with the `age` CLI.
+// because age generates a fresh salt per file. To make unlock and reads fast
+// each garden has its own random key, wrapped *once* behind the passphrase
+// (scrypt runs a single time), and note files are encrypted to that key's
+// recipient — no per-file KDF. The wrapped key file is standard age ciphertext
+// and the note files are standard age `mlkem768x25519` files, so both remain
+// decryptable with the `age` CLI (1.3 or later).
 // ============================================================================
 
-/// Generate a fresh, random per-garden X25519 identity.
-pub fn generate_identity() -> x25519::Identity {
-    x25519::Identity::generate()
-}
-
-/// Encrypt `content` to an X25519 recipient. No per-file KDF — fast.
+/// Encrypt `content` to a garden's post-quantum recipient. No per-file KDF.
+///
+/// ```
+/// use tend_storage::encryption::{encrypt_to_recipient, is_post_quantum, Keys};
+/// let keys = Keys::generate();
+/// let sealed = encrypt_to_recipient("hello", &keys.recipient().unwrap()).unwrap();
+/// assert!(is_post_quantum(&sealed));
+/// assert_eq!(keys.decrypt(&sealed).unwrap(), "hello");
+///
+/// // Edge case: empty content is still a valid file.
+/// let empty = encrypt_to_recipient("", &keys.recipient().unwrap()).unwrap();
+/// assert_eq!(keys.decrypt(&empty).unwrap(), "");
+/// ```
 pub fn encrypt_to_recipient(
     content: &str,
-    recipient: &x25519::Recipient,
+    recipient: &Recipient,
 ) -> Result<Vec<u8>, EncryptionError> {
     age::encrypt(recipient, content.as_bytes())
         .map_err(|e| EncryptionError::EncryptionFailed(e.to_string()))
 }
 
-/// Decrypt `encrypted` with an X25519 identity. No per-file KDF — fast.
+/// Wrap a garden's keys behind the passphrase (scrypt runs once here) for
+/// on-disk storage. Output is standard age-scrypt ciphertext of the key file
+/// text, so `age -d` with the passphrase yields a file `age -d -i` accepts.
 ///
-/// Returns an error (rather than panicking) when the ciphertext is not for this
-/// identity — e.g. a legacy passphrase-scrypt file — so callers can fall back.
-pub fn decrypt_with_identity(
-    encrypted: &[u8],
-    identity: &x25519::Identity,
-) -> Result<String, EncryptionError> {
-    let decrypted = age::decrypt(identity, encrypted)
-        .map_err(|e| EncryptionError::DecryptionFailed(e.to_string()))?;
-    String::from_utf8(decrypted)
-        .map_err(|e| EncryptionError::DecryptionFailed(format!("Invalid UTF-8: {}", e)))
+/// ```
+/// use tend_storage::encryption::{unwrap_identity, wrap_identity, Keys};
+/// use age::secrecy::ExposeSecret;
+/// let keys = Keys::generate();
+/// let wrapped = wrap_identity(&keys, "passphrase").unwrap();
+/// let back = unwrap_identity(&wrapped, "passphrase").unwrap();
+/// assert_eq!(back.to_text().expose_secret(), keys.to_text().expose_secret());
+/// ```
+pub fn wrap_identity(keys: &Keys, passphrase: &str) -> Result<Vec<u8>, EncryptionError> {
+    encrypt(keys.to_text().expose_secret(), passphrase)
 }
 
-/// Wrap an identity's secret key behind the passphrase (scrypt runs once here)
-/// for on-disk storage. Output is standard age-scrypt ciphertext.
-pub fn wrap_identity(
-    identity: &x25519::Identity,
-    passphrase: &str,
-) -> Result<Vec<u8>, EncryptionError> {
-    encrypt(identity.to_string().expose_secret(), passphrase)
-}
-
-/// Unwrap a stored identity with the passphrase (scrypt runs once here). A wrong
+/// Unwrap stored keys with the passphrase (scrypt runs once here). A wrong
 /// passphrase yields [`EncryptionError::WrongPassphrase`].
-pub fn unwrap_identity(
-    wrapped: &[u8],
-    passphrase: &str,
-) -> Result<x25519::Identity, EncryptionError> {
-    let secret = decrypt(wrapped, passphrase)?;
-    x25519::Identity::from_str(secret.trim())
-        .map_err(|e| EncryptionError::DecryptionFailed(format!("Invalid identity key: {}", e)))
+///
+/// ```
+/// use tend_storage::encryption::{unwrap_identity, wrap_identity, EncryptionError, Keys};
+/// let wrapped = wrap_identity(&Keys::generate(), "right").unwrap();
+/// assert!(matches!(
+///     unwrap_identity(&wrapped, "wrong"),
+///     Err(EncryptionError::WrongPassphrase)
+/// ));
+/// ```
+pub fn unwrap_identity(wrapped: &[u8], passphrase: &str) -> Result<Keys, EncryptionError> {
+    Keys::parse(&decrypt(wrapped, passphrase)?)
+}
+
+/// Re-encrypt one file to the garden's post-quantum recipient.
+///
+/// Returns `Ok(None)` when the file is already post-quantum (nothing to do, and
+/// nothing is decrypted to find that out), `Ok(Some(bytes))` with the new
+/// ciphertext otherwise, and an error when no key opens the file. `passphrase`
+/// additionally opens files from before gardens had keys at all, which were
+/// encrypted straight to the passphrase.
+///
+/// The one step of an upgrade that the server and the browser share.
+///
+/// ```
+/// use tend_storage::encryption::{encrypt_to_recipient, reencrypt, Keys};
+/// let keys = Keys::generate();
+/// let sealed = encrypt_to_recipient("hello", &keys.recipient().unwrap()).unwrap();
+/// assert!(reencrypt(&sealed, &keys, None).unwrap().is_none());
+///
+/// // Edge case: a file no key opens is an error, not a silent skip.
+/// assert!(reencrypt(b"not an age file", &keys, None).is_err());
+/// ```
+pub fn reencrypt(
+    encrypted: &[u8],
+    keys: &Keys,
+    passphrase: Option<&str>,
+) -> Result<Option<Vec<u8>>, EncryptionError> {
+    if is_post_quantum(encrypted) {
+        return Ok(None);
+    }
+    let recipient = keys.recipient().ok_or_else(|| {
+        EncryptionError::EncryptionFailed("garden has no post-quantum key yet".into())
+    })?;
+    let content = match (keys.decrypt(encrypted), passphrase) {
+        (Ok(content), _) => content,
+        (Err(_), Some(passphrase)) => decrypt(encrypted, passphrase)?,
+        (Err(e), None) => return Err(e),
+    };
+    let sealed = encrypt_to_recipient(&content, &recipient)?;
+    assert!(is_post_quantum(&sealed), "re-encryption must produce a post-quantum file");
+    Ok(Some(sealed))
 }
 
 /// Check if data looks like an age-encrypted file.
@@ -428,38 +470,98 @@ mod tests {
 
     #[test]
     fn test_identity_encrypt_decrypt_roundtrip() {
-        let identity = generate_identity();
-        let recipient = identity.to_public();
+        let keys = Keys::generate();
         let content = "Fast path content\n- no per-file scrypt";
 
-        let encrypted = encrypt_to_recipient(content, &recipient).unwrap();
+        let encrypted = encrypt_to_recipient(content, &keys.recipient().unwrap()).unwrap();
         assert!(is_age_encrypted(&encrypted));
-        assert_eq!(decrypt_with_identity(&encrypted, &identity).unwrap(), content);
+        assert!(is_post_quantum(&encrypted));
+        assert_eq!(keys.decrypt(&encrypted).unwrap(), content);
     }
 
     #[test]
     fn test_wrap_unwrap_identity_roundtrip() {
-        let identity = generate_identity();
-        let passphrase = "garden-passphrase";
+        // Both shapes of key file survive the passphrase wrapping: a fresh
+        // garden's single key, and an upgraded garden's pair.
+        for keys in [Keys::generate(), legacy_keys().upgraded()] {
+            let passphrase = "garden-passphrase";
 
-        let wrapped = wrap_identity(&identity, passphrase).unwrap();
-        assert!(is_age_encrypted(&wrapped));
-        let unwrapped = unwrap_identity(&wrapped, passphrase).unwrap();
+            let wrapped = wrap_identity(&keys, passphrase).unwrap();
+            assert!(is_age_encrypted(&wrapped));
+            // The key file itself is passphrase-only, never post-quantum
+            // *recipient* ciphertext: an upgrade must not mistake it for a note.
+            assert!(!is_post_quantum(&wrapped));
+            let unwrapped = unwrap_identity(&wrapped, passphrase).unwrap();
+            assert_eq!(
+                unwrapped.to_text().expose_secret(),
+                keys.to_text().expose_secret()
+            );
 
-        // Same identity: content encrypted to the original recipient decrypts
-        // with the unwrapped identity.
-        let ct = encrypt_to_recipient("hi", &identity.to_public()).unwrap();
-        assert_eq!(decrypt_with_identity(&ct, &unwrapped).unwrap(), "hi");
+            // Same keys: content encrypted to the original recipient decrypts
+            // with the unwrapped ones.
+            let ct = encrypt_to_recipient("hi", &keys.recipient().unwrap()).unwrap();
+            assert_eq!(unwrapped.decrypt(&ct).unwrap(), "hi");
+        }
     }
 
     #[test]
     fn test_unwrap_identity_wrong_passphrase() {
-        let identity = generate_identity();
-        let wrapped = wrap_identity(&identity, "right").unwrap();
+        let wrapped = wrap_identity(&Keys::generate(), "right").unwrap();
         assert!(matches!(
             unwrap_identity(&wrapped, "wrong"),
             Err(EncryptionError::WrongPassphrase)
         ));
+    }
+
+    #[test]
+    fn test_unwrap_identity_reads_a_legacy_key_file() {
+        // What every garden created before the upgrade has on disk: the bare
+        // X25519 secret, no trailing newline, wrapped by the passphrase.
+        let old = legacy_key();
+        let wrapped = encrypt(old.to_string().expose_secret(), "pass").unwrap();
+        let keys = unwrap_identity(&wrapped, "pass").unwrap();
+        assert!(keys.needs_upgrade());
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn test_reencrypt_table() {
+        let old = legacy_keys();
+        let both = old.upgraded();
+        let fresh = Keys::generate();
+        let x25519_file = age::encrypt(&old.legacy.as_ref().unwrap().to_public(), "old".as_bytes()).unwrap();
+        let scrypt_file = encrypt("older", "pass").unwrap();
+        let pq_file = encrypt_to_recipient("new", &both.recipient().unwrap()).unwrap();
+
+        // (keys, passphrase, file) -> Ok(Some(plaintext of the rewritten file)),
+        // Ok(None) for "left alone", Err(()) for a failure.
+        type Case<'a> = (&'a Keys, Option<&'a str>, &'a [u8], Result<Option<&'a str>, ()>);
+        let cases: Vec<Case> = vec![
+            // normal: an X25519 file is rewritten, a post-quantum one left alone
+            (&both, None, &x25519_file, Ok(Some("old"))),
+            (&both, None, &pq_file, Ok(None)),
+            // the oldest format needs the passphrase
+            (&both, Some("pass"), &scrypt_file, Ok(Some("older"))),
+            (&both, Some("wrong"), &scrypt_file, Err(())),
+            (&both, None, &scrypt_file, Err(())),
+            // boundary: someone else's post-quantum file is left alone unread
+            (&fresh, None, &pq_file, Ok(None)),
+            // degenerate: no post-quantum key yet, the wrong keys, not a file
+            (&old, None, &x25519_file, Err(())),
+            (&fresh, None, &x25519_file, Err(())),
+            (&both, Some("pass"), b"- plain markdown", Err(())),
+            (&both, None, b"", Err(())),
+        ];
+        for (i, (keys, passphrase, file, expected)) in cases.into_iter().enumerate() {
+            let got = reencrypt(file, keys, passphrase).map_err(|_| ());
+            let plain = got.map(|out| {
+                out.map(|sealed| {
+                    assert!(is_post_quantum(&sealed), "case {i}");
+                    keys.decrypt(&sealed).unwrap()
+                })
+            });
+            assert_eq!(plain.as_ref().map(|o| o.as_deref()), expected.as_ref().map(|o| *o), "case {i}");
+        }
     }
 
     /// A classic X25519 key, as gardens had before the upgrade.
