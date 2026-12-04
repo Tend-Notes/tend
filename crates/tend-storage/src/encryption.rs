@@ -2,8 +2,16 @@
 //! Age-based encryption for garden files
 //!
 //! This module provides transparent encryption/decryption of markdown files
-//! using the age encryption format. Files are encrypted with a passphrase
-//! and can be recovered using the standard `age` CLI tool.
+//! using the age encryption format. Each garden has a post-quantum key
+//! (age's `mlkem768x25519`: ML-KEM-768 combined with X25519); note files are
+//! encrypted to it, and the key itself is stored wrapped by the garden's
+//! passphrase. Everything can be recovered with the standard `age` CLI tool.
+//!
+//! Gardens created before age 0.13 were encrypted to a classic X25519 key,
+//! which a future quantum computer could break. Such a garden is upgraded when
+//! it is next unlocked: it gains a post-quantum key, its files are rewritten,
+//! and the old key is kept — for decrypting only — so earlier copies of the
+//! notes (git history, backups) stay readable. See [`Keys`].
 //!
 //! # What gets encrypted
 //!
@@ -21,18 +29,26 @@
 //!
 //! # Recovery outside Tend
 //!
-//! Encrypted files use the standard age format and can be decrypted with:
+//! Encrypted files use the standard age format. The passphrase opens the key
+//! file, and the key file opens the notes (needs `age` 1.3 or later, the first
+//! with post-quantum keys):
 //! ```bash
-//! age -d -o decrypted.md encrypted.md.age
+//! cd /path/to/garden
+//! age -d -o keys.txt .tend/identity.age      # asks for the passphrase
+//! age -d -i keys.txt -o decrypted.md pages/encrypted.md.age
 //! ```
 //!
 //! To decrypt an entire garden:
 //! ```bash
-//! cd /path/to/garden
-//! for f in pages/*.age journals/*.age; do
-//!   age -d -o "${f%.age}" "$f"
+//! find . -name '*.md.age' -not -path './.git/*' | while read -r f; do
+//!   age -d -i keys.txt -o "${f%.age}" "$f"
 //! done
+//! rm keys.txt                                 # it is the garden's secret key
 //! ```
+//!
+//! `keys.txt` holds one key per line. A garden upgraded from an X25519 key has
+//! that old key on the second line, so the same command also decrypts copies
+//! of its notes made before the upgrade.
 
 use std::str::FromStr;
 

@@ -4,6 +4,19 @@ All notable changes to Tend are documented in this file.
 
 ## [Unreleased]
 
+### Security
+- Encrypted gardens now use a post-quantum key: age's hybrid `mlkem768x25519` (ML-KEM-768 combined with X25519), replacing the classic X25519 key. New gardens get one from the start
+- A garden still on an X25519 key must be upgraded when it is next unlocked. Tend accepts the passphrase, explains what the upgrade does, and changes nothing unless you continue; cancelling leaves the garden locked. The upgrade re-encrypts every note in place, keeps the old key for decrypting earlier copies, and resumes at the next unlock if interrupted. It works the same for server gardens and local-folder gardens
+- Copies of notes made before an upgrade (git history, a git remote, backups) are not changed and remain encrypted to the old key
+- Production builds can no longer encrypt to an X25519 recipient at all (`age` is built with `legacy-decrypt` only)
+
+### Changed
+- `age` 0.11 → 0.13. Minimum Rust is now 1.87; the Docker build image moves from Rust 1.85 to 1.91
+- Recovering an encrypted garden by hand now needs `age` 1.3 or later. The README's recovery steps are corrected: the passphrase opens the key file, and the key file opens the notes
+- `POST /gardens/unlock` accepts `upgrade: true`, answers `409` with code `UPGRADE_REQUIRED` for a garden that needs it, and reports what the re-encryption pass did
+- The pass that re-encrypts files at unlock now covers every `.age` file in the garden, not only `pages/` and `journals/`, and its temporary files are no longer picked up by git backup
+- An older Tend cannot open a garden once it has been upgraded
+
 ### Added
 - Collapsed-sidebar badge showing count of due/overdue tasks (1-9, or `*` for 10+) with red-faded background; click opens the task manager (49fe77f)
 - Full-canvas task manager view (Alt+Shift+T) with view filters (Today / Overdue / Due soon / Starting soon / No due date / All active / Completed) and priority multi-select (High/Medium/Low/None) with theme-colored fills (921f548, d362e58, 3114c6a, 08a2ff4, 2df328d, 351ad4c)
