@@ -16,8 +16,9 @@ use tend_core::{ContentType, Organization};
 
 use crate::auth::AuthenticatedUser;
 use crate::config::{base_dir, gardens_json_path, gardens_root, user_gardens_json_path, user_gardens_root};
-use crate::error::AppError;
+use crate::error::{unlock_error, AppError};
 use crate::state::AppState;
+use tend_storage::EncryptedFileManager;
 
 /// Garden configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +107,11 @@ pub struct SwitchGardenRequest {
 pub struct UnlockGardenRequest {
     pub id: String,
     pub passphrase: String,
+    /// The user's agreement to upgrade a garden that is still encrypted with
+    /// its legacy X25519 key. Without it such a garden answers 409
+    /// `UPGRADE_REQUIRED` and stays locked; it has no effect on any other.
+    #[serde(default)]
+    pub upgrade: bool,
 }
 
 /// Request to rename a garden
@@ -832,11 +838,12 @@ pub async fn unlock_garden(
     // get_user_state: with an encrypted garden active there is no state to get
     // (it can't be built without the passphrase), so asking for it first made
     // unlocking impossible after a server restart.
+    let garden_path = garden.path.clone();
     match state
-        .unlock_user_garden(&user.username, &req.id, req.passphrase)
+        .unlock_user_garden(&user.username, &req.id, req.passphrase, req.upgrade)
         .await
     {
-        Ok(_) => {
+        Ok(report) => {
             config.active = req.id.clone();
             save_user_gardens_config(&user.username, &config)
                 .map_err(|e| AppError::Internal(format!("Failed to save gardens config: {}", e)))?;
@@ -844,19 +851,20 @@ pub async fn unlock_garden(
             // Broadcast garden switch event
             state.broadcast_garden_switched(&user.username, &req.id);
 
+            // What the re-encryption pass did, so the client can say so after
+            // an upgrade: files rewritten, files no key opens, and whether any
+            // of the upgrade is still outstanding (it resumes at next unlock).
             Ok(Json(serde_json::json!({
                 "active": req.id,
-                "message": "Garden unlocked and switched successfully."
+                "message": "Garden unlocked and switched successfully.",
+                "upgrade": {
+                    "rewritten": report.rewritten,
+                    "unreadable": report.unreadable,
+                    "pending": EncryptedFileManager::upgrade_pending(&garden_path),
+                }
             })))
         }
-        Err(e) => {
-            let err_msg = e.to_string();
-            if err_msg.contains("Invalid passphrase") {
-                Err(AppError::Unauthorized("Invalid passphrase".to_string()))
-            } else {
-                Err(AppError::Internal(format!("Failed to unlock garden: {}", e)))
-            }
-        }
+        Err(e) => Err(unlock_error(e, &req.id)),
     }
 }
 

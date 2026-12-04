@@ -34,7 +34,7 @@ pub use names::{decode_filename, encode_filename, validate_safe_name};
 pub use paths::{sheet_meta, sheet_ref, sheet_ref_meta, sheet_rel, sort_sheets, ENCRYPTED_EXT, MD_EXT};
 
 #[cfg(feature = "fs")]
-pub use encrypted_fs::EncryptedFileManager;
+pub use encrypted_fs::{EncryptedFileManager, UpgradeReport};
 #[cfg(feature = "fs")]
 pub use fs::FileManager;
 #[cfg(feature = "fs")]

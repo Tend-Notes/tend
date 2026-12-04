@@ -4510,6 +4510,7 @@ dependencies = [
 name = "tend-server"
 version = "0.7.0"
 dependencies = [
+ "age",
  "anyhow",
  "axum",
  "axum-extra",
