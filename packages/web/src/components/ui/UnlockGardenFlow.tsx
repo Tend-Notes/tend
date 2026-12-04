@@ -12,7 +12,12 @@
 // where that logic is tested; this component only holds the state.
 
 import { useRef, useState } from 'react'
-import { afterAttempt, type UnlockOutcome, type UnlockStep } from '../../lib/gardenUnlock'
+import {
+  afterAttempt,
+  type UnlockOutcome,
+  type UnlockStep,
+  type UpgradeSummary,
+} from '../../lib/gardenUnlock'
 import { UnlockGardenDialog } from './UnlockGardenDialog'
 import { UpgradeGardenDialog, UpgradeReportDialog } from './UpgradeGardenDialog'
 
@@ -28,6 +33,12 @@ interface UnlockGardenFlowProps {
   /** The garden is open and every dialog has been dealt with. */
   onUnlocked: () => void
   /**
+   * Take an upgrade report to be shown elsewhere, instead of showing it here.
+   * For a caller that will not survive the garden opening (the local gardens
+   * list); `onUnlocked` then follows at once.
+   */
+  onReport?: (upgrade: UpgradeSummary) => void
+  /**
    * Back out without unlocking. Omit where there is nothing usable behind the
    * dialogs: the passphrase prompt then cannot be dismissed, and cancelling
    * the upgrade returns to it with the garden still locked.
@@ -35,7 +46,13 @@ interface UnlockGardenFlowProps {
   onCancel?: () => void
 }
 
-export function UnlockGardenFlow({ local, attempt, onUnlocked, onCancel }: UnlockGardenFlowProps) {
+export function UnlockGardenFlow({
+  local,
+  attempt,
+  onUnlocked,
+  onReport,
+  onCancel,
+}: UnlockGardenFlowProps) {
   const [at, setAt] = useState<UnlockStep>({ step: 'passphrase', error: null })
   const [busy, setBusy] = useState(false)
   // Held between the passphrase prompt and the upgrade it turns out to need,
@@ -50,7 +67,10 @@ export function UnlockGardenFlow({ local, attempt, onUnlocked, onCancel }: Unloc
       const next = afterAttempt(upgrade, await attempt(entered, upgrade))
       passphrase.current = next.step === 'upgrade' ? entered : null
       if (next.step === 'done') onUnlocked()
-      else setAt(next)
+      else if (next.step === 'report' && onReport) {
+        onReport(next.upgrade)
+        onUnlocked()
+      } else setAt(next)
     } finally {
       setBusy(false)
     }

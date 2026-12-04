@@ -20,6 +20,8 @@
 // against the fake in localGardenStore.test.ts.
 
 import { launch, APP, check, done } from './lib.mjs'
+import { existsSync, readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 
 const PASSPHRASE = 'correct-horse-battery-staple'
 const SECRET = 'the-quiet-part-nobody-should-see'
@@ -218,11 +220,46 @@ await page.goto(APP, { waitUntil: 'networkidle' })
 
 // --- open the sidebar's gardens section -------------------------------------
 
-await page.getByTitle('Options').click().catch(() => {})
-const settings = page.getByRole('button', { name: /^Settings$/ })
-if (await settings.count()) await settings.first().click()
-await page.getByText('Gardens', { exact: true }).click()
-await page.waitForTimeout(400)
+// A fresh browser starts with the sidebar collapsed to its rail, where there is
+// no Options button to click. Expand it through the UI store, as the rail's own
+// expand button does.
+const showSidebar = () =>
+  page.evaluate(async () => {
+    const { useUIStore } = await import('/src/stores/uiStore.ts')
+    useUIStore.getState().setSidebarOpen(true)
+  })
+
+const gardensListed = () =>
+  page
+    .getByRole('button', { name: '+ New garden' })
+    .isVisible()
+    .catch(() => false)
+
+// Get the gardens list on screen, from wherever the sidebar happens to be.
+// Both the sidebar's mode and whether the section is expanded are remembered
+// between runs, and both controls are toggles, so each is only clicked when
+// what it leads to is not already showing.
+const openGardens = async () => {
+  await showSidebar()
+  await page.waitForTimeout(300)
+  if (await gardensListed()) return
+
+  const settingsBtn = page.getByRole('button', { name: /^Settings$/ })
+  const section = page.getByText('Gardens', { exact: true })
+  if (!(await settingsBtn.count()) && !(await section.count())) {
+    await page.getByTitle('Options').click({ timeout: 3000 }).catch(() => {})
+    await page.waitForTimeout(300)
+  }
+  if ((await settingsBtn.count()) && !(await section.count())) {
+    await settingsBtn.first().click()
+    await page.waitForTimeout(300)
+  }
+  for (let attempt = 0; attempt < 3 && !(await gardensListed()); attempt++) {
+    if (await section.count()) await section.first().click()
+    await page.waitForTimeout(500)
+  }
+}
+await openGardens()
 
 check(
   'the gardens section lists the server gardens',
@@ -343,28 +380,6 @@ check(
 // --- lock it, and confirm the content goes with the key ----------------------
 
 // Back into the sidebar: opening the garden navigated away from settings.
-const openGardens = async () => {
-  if (await page.getByRole('button', { name: /^Lock$/ }).count()) return
-  await page.getByTitle('Options').click().catch(() => {})
-  await page.waitForTimeout(300)
-  const settingsBtn = page.getByRole('button', { name: /^Settings$/ })
-  if (await settingsBtn.count()) await settingsBtn.first().click()
-  await page.waitForTimeout(300)
-  // The section remembers whether it was open, so one click may collapse it.
-  // Click until the gardens list is actually on screen.
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (
-      await page
-        .getByRole('button', { name: '+ New garden' })
-        .isVisible()
-        .catch(() => false)
-    )
-      break
-    const gardens = page.getByText('Gardens', { exact: true })
-    if (await gardens.count()) await gardens.first().click()
-    await page.waitForTimeout(500)
-  }
-}
 await openGardens()
 
 const lock = page.getByRole('button', { name: /^Lock$/ })
@@ -378,6 +393,160 @@ if (await lock.count()) {
     return localSession() === null
   })
   check('the identity is gone from memory after locking', sessionAfterLock)
+}
+
+// --- a garden still on its old key is upgraded only when the user agrees ------
+//
+// The locked garden is turned into one from before post-quantum keys: its key
+// file is swapped for the legacy fixture (one X25519 key) and a note encrypted
+// to that key is added. The fixtures come from the Rust suite, built with age
+// itself, because Tend no longer has code that writes that format.
+//
+// A file that is not ciphertext at all is planted beside it: the "file that
+// could not be read" the upgrade has to report rather than trip over. (The
+// journal written above is already in the post-quantum format, so the upgrade
+// recognizes it from its header and leaves it alone without reading it.)
+
+const FIXTURES = fileURLToPath(new URL('../../../crates/tend-wasm/tests/fixtures/', import.meta.url))
+
+if (!existsSync(`${FIXTURES}legacy-identity.age`)) {
+  console.log('SKIP  legacy fixtures missing - run `make test` first; upgrade checks not run')
+} else {
+  const LEGACY_NOTE = 'sealed/pages/Old.md.age'
+  const KEY_FILE = 'sealed/.tend/identity.age'
+  const MARKER = 'sealed/.tend/upgrade.pending'
+
+  // Write a file into the fake folder through the same API the app uses.
+  const plant = (path, bytes) =>
+    page.evaluate(
+      async ([path, bytes]) => {
+        const parts = path.split('/')
+        const name = parts.pop()
+        let dir = window.__tendFakeRoot
+        for (const part of parts) dir = await dir.getDirectoryHandle(part, { create: true })
+        const writable = await (await dir.getFileHandle(name, { create: true })).createWritable()
+        await writable.write(new Uint8Array(bytes))
+        await writable.close()
+      },
+      [path, [...bytes]]
+    )
+  const snapshot = () => page.evaluate(() => window.__tendFakeRoot.__snapshot())
+
+  await plant(KEY_FILE, readFileSync(`${FIXTURES}legacy-identity.age`))
+  await plant(LEGACY_NOTE, readFileSync(`${FIXTURES}legacy-note.md.age`))
+  const JUNK = 'sealed/pages/Junk.md.age'
+  await plant(JUNK, Buffer.from('not-real-ciphertext'))
+  const beforeUpgrade = await snapshot()
+  check('setup: the old note is not post-quantum', !beforeUpgrade[LEGACY_NOTE].includes('mlkem768x25519'))
+
+  const upgradeHeading = page.getByRole('heading', { name: "Upgrade this garden's encryption" })
+  const openSealed = async () => {
+    await openGardens()
+    await page.getByText('Sealed', { exact: true }).first().click()
+    await page.getByLabel('Passphrase').waitFor({ timeout: 5000 }).catch(() => {})
+    await page.getByLabel('Passphrase').fill(PASSPHRASE)
+    await page.getByRole('button', { name: /^Unlock$/ }).click()
+    // scrypt in wasm, once, to unwrap the key file.
+    await upgradeHeading.waitFor({ timeout: 30000 }).catch(() => {})
+  }
+  const sessionOpen = () =>
+    page.evaluate(async () => {
+      const { localSession } = await import('/src/lib/local/localBackend.ts')
+      return localSession() !== null
+    })
+
+  // Passphrase accepted, upgrade explained, nothing touched.
+  await openSealed()
+  check('legacy garden: the upgrade is explained after the passphrase', await upgradeHeading.isVisible().catch(() => false))
+  check('legacy garden: it is not open yet', !(await sessionOpen()))
+  check(
+    'legacy garden: nothing in the folder has changed',
+    JSON.stringify(await snapshot()) === JSON.stringify(beforeUpgrade)
+  )
+  check(
+    'legacy garden: the dialog says to keep the tab open',
+    (await page.getByText(/Keep this tab open until it finishes/).count()) > 0
+  )
+
+  // Cancel: still locked, still untouched.
+  await page.getByRole('button', { name: /^Cancel$/ }).click()
+  await page.waitForTimeout(500)
+  check('upgrade cancelled: the dialogs are gone', !(await upgradeHeading.isVisible().catch(() => false)))
+  check('upgrade cancelled: the garden is still locked', !(await sessionOpen()))
+  check(
+    'upgrade cancelled: nothing in the folder has changed',
+    JSON.stringify(await snapshot()) === JSON.stringify(beforeUpgrade)
+  )
+
+  // Continue: upgraded, with the unreadable journal reported.
+  await openSealed()
+  await page.getByRole('button', { name: 'Upgrade and open' }).click()
+  const report = page.getByRole('heading', { name: 'Encryption upgraded, with exceptions' })
+  // scrypt twice more (the passphrase check, then wrapping the new key file).
+  await report.waitFor({ timeout: 60000 }).catch(() => {})
+
+  const afterUpgrade = await snapshot()
+  check('upgrade: the old note is now post-quantum', afterUpgrade[LEGACY_NOTE]?.includes('mlkem768x25519') === true)
+  check('upgrade: the key file was rewritten', afterUpgrade[KEY_FILE] !== beforeUpgrade[KEY_FILE])
+  check('upgrade: the key file is still passphrase-wrapped, not a note', !afterUpgrade[KEY_FILE].includes('mlkem768x25519'))
+  check('upgrade: no marker is left behind', !(MARKER in afterUpgrade))
+  check('upgrade: the report is shown', await report.isVisible().catch(() => false))
+  check('upgrade: it counts the note that was re-encrypted', (await page.getByText(/1 note was re-encrypted/).count()) > 0)
+  check(
+    'upgrade: the file no key opens is named, and left as it was',
+    (await page.getByText('pages/Junk.md.age').count()) > 0 &&
+      afterUpgrade[JUNK] === 'not-real-ciphertext'
+  )
+  const journal = Object.keys(beforeUpgrade).find((p) => p.startsWith('sealed/journals/'))
+  check(
+    'upgrade: a file already post-quantum is left alone',
+    !!journal && afterUpgrade[journal] === beforeUpgrade[journal]
+  )
+
+  await page.getByRole('button', { name: 'Open garden' }).click()
+  await page.waitForTimeout(1500)
+  check('upgrade: the garden is open', await sessionOpen())
+
+  // The session's keys read the rewritten note and an old copy of it, and
+  // write post-quantum.
+  const keys = await page.evaluate(
+    async ([oldCopy]) => {
+      const { localSession } = await import('/src/lib/local/localBackend.ts')
+      const { loadWasm } = await import('/src/lib/wasm/index.ts')
+      const wasm = await loadWasm()
+      const identity = localSession().identity
+      return {
+        lines: identity.split('\n').map((l) => l.slice(0, 19)),
+        recipient: wasm.identity_to_recipient(identity).slice(0, 7),
+        oldCopy: wasm.decrypt_with_identity(new Uint8Array(oldCopy), identity),
+      }
+    },
+    [[...readFileSync(`${FIXTURES}legacy-note.md.age`)]]
+  )
+  check(
+    'upgrade: the key file holds the new key first and the old key second',
+    keys.lines.length === 2 && keys.lines[0] === 'AGE-SECRET-KEY-PQ-1' && keys.lines[1].startsWith('AGE-SECRET-KEY-1')
+  )
+  check('upgrade: new notes go to the post-quantum key', keys.recipient === 'age1pq1')
+  check('upgrade: a copy from before the upgrade still opens', keys.oldCopy === 'note from before the upgrade')
+
+  // And it is now an ordinary encrypted garden: lock, unlock, no dialog.
+  await openGardens()
+  await page.getByRole('button', { name: /^Lock$/ }).first().click()
+  await page.waitForTimeout(1000)
+  await openGardens()
+  await page.getByText('Sealed', { exact: true }).first().click()
+  await page.getByLabel('Passphrase').fill(PASSPHRASE)
+  await page.getByRole('button', { name: /^Unlock$/ }).click()
+  await page.waitForFunction(
+    async () => {
+      const { localSession } = await import('/src/lib/local/localBackend.ts')
+      return localSession() !== null
+    },
+    { timeout: 30000 }
+  ).catch(() => {})
+  check('afterwards: it opens on the passphrase alone', await sessionOpen())
+  check('afterwards: no upgrade is offered', !(await upgradeHeading.isVisible().catch(() => false)))
 }
 
 await browser.close()

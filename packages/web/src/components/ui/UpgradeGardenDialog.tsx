@@ -14,6 +14,7 @@
 
 import { GardenChoiceDialog } from './GardenChoiceDialog'
 import type { UpgradeSummary } from '../../lib/gardenUnlock'
+import { useUpgradeReportStore } from '../../stores/upgradeReportStore'
 
 function KeyIcon() {
   return (
@@ -93,6 +94,18 @@ export function UpgradeGardenDialog({
       onCancel={onCancel}
     />
   )
+}
+
+/**
+ * Shows a report parked in the upgrade-report store. Mounted once, at the top
+ * of the app; see that store for why a local garden's report has to live there.
+ */
+export function UpgradeReportHost() {
+  const report = useUpgradeReportStore((s) => s.report)
+  const dismiss = useUpgradeReportStore((s) => s.dismiss)
+
+  if (!report) return null
+  return <UpgradeReportDialog upgrade={report} onContinue={dismiss} />
 }
 
 /** At most this many unreadable files are named; the rest are counted. */

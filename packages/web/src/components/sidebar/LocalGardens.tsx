@@ -20,6 +20,7 @@
 import { useEffect, useState } from 'react'
 import { UnlockGardenFlow } from '../ui/UnlockGardenFlow'
 import { NO_UPGRADE, type UnlockOutcome } from '../../lib/gardenUnlock'
+import { useUpgradeReportStore } from '../../stores/upgradeReportStore'
 import { useLocalGardenStore } from '../../stores/localGardenStore'
 
 /** A folder, for the badge beside a local garden's name. */
@@ -297,6 +298,9 @@ export function LocalGardens() {
           local
           attempt={attemptUnlock}
           onUnlocked={() => setUnlockId(null)}
+          // Opening the garden re-renders this list, so a report shown from
+          // here would vanish with it; the app shows it instead.
+          onReport={(upgrade) => useUpgradeReportStore.getState().show(upgrade)}
           onCancel={() => {
             setUnlockId(null)
             clearError()
