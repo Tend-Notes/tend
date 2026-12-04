@@ -37,11 +37,12 @@ uuid = { workspace = true, features = ["js"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Randomness on wasm comes from the browser's crypto. Two major versions of
-# getrandom are in the tree — uuid uses 0.3, age's dependencies use 0.2 — and
-# each needs its web backend turned on explicitly. These entries exist purely
-# so cargo's feature unification enables them; no code here calls getrandom.
+# getrandom are in the tree — uuid uses 0.3, age 0.13 (via rand 0.10) uses 0.4 —
+# and each needs its web backend turned on explicitly. These entries exist
+# purely so cargo's feature unification enables them; no code here calls
+# getrandom.
 getrandom = { version = "0.3", features = ["wasm_js"] }
-getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 
 [dev-dependencies]
 pretty_assertions = "1.4"
