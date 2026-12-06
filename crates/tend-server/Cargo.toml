@@ -77,3 +77,8 @@ tempfile = { workspace = true }
 
 # Streaming utilities
 tokio-stream = "0.1"
+
+[dev-dependencies]
+# To build a garden as it was before the post-quantum upgrade. The server
+# itself never names age; the storage crate does.
+age = { workspace = true, features = ["legacy"] }

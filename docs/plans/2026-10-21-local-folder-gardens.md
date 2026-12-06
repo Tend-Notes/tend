@@ -7,6 +7,13 @@ root). Tasks 5, 6 and the task 7 UI are open. Nothing has yet run in a real
 browser against a real folder — the picker needs a user gesture, so that waits
 on the UI.
 
+**Note, 2026-12-04:** this plan describes the garden key as an X25519 identity,
+which is what it was when the plan was written. Gardens now use a post-quantum
+key (age `mlkem768x25519`), and a local-folder garden still on an X25519 key is
+upgraded in the browser, with the user's agreement, when it is next unlocked.
+Wherever the text below says "X25519 identity" or "X25519 recipient", read "the
+garden's key" and "the garden's recipient"; the design is otherwise unchanged.
+
 **Goal:** Let a garden's files live in a folder on the user's own machine,
 chosen through the browser's directory picker, instead of in the server's garden
 directory — so sensitive work notes can sit on a work laptop and never reach the

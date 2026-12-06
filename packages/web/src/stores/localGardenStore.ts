@@ -25,13 +25,17 @@ import {
   createLocalGarden,
   forgetLocalGarden,
   isSupported,
+  localGardenNeedsUpgrade,
   openLocalGarden,
   pickGardensRoot,
   reconnectRoot,
   rootStatus,
   unlockLocalGarden,
+  upgradeLocalGarden,
   type RootStatus,
 } from '../lib/local/gardenRoot'
+import { localDraftScope, rewriteSealedDrafts } from '../lib/draftStore'
+import type { UpgradeSummary } from '../lib/gardenUnlock'
 import { IndexedDbRegistry, type LocalGarden, type RegistryStore } from '../lib/local/registry'
 import { activateGarden, clearGardenState } from './gardenSwitch'
 
@@ -61,8 +65,18 @@ interface LocalGardenState {
   /**
    * Open a garden. An encrypted one needs its passphrase; without it this
    * reports `needsPassphrase` and opens nothing.
+   *
+   * A garden still encrypted with its old X25519 key (or left half-way through
+   * an upgrade) does not open on the passphrase alone either: this reports
+   * `needsUpgrade`, having changed nothing. `upgrade` is the person's
+   * agreement; with it the garden is upgraded and then opened, and `upgraded`
+   * says what that did.
    */
-  open: (id: string, passphrase?: string) => Promise<{ needsPassphrase: boolean }>
+  open: (
+    id: string,
+    passphrase?: string,
+    upgrade?: boolean
+  ) => Promise<{ needsPassphrase: boolean; needsUpgrade?: boolean; upgraded?: UpgradeSummary }>
   /**
    * Close the open local garden, dropping its identity and everything derived
    * from it.
@@ -184,7 +198,7 @@ export const useLocalGardenStore = create<LocalGardenState>((set, get) => ({
     }
   },
 
-  open: async (id, passphrase) => {
+  open: async (id, passphrase, upgrade = false) => {
     const { status, gardens } = get()
     if (status.state !== 'ready') {
       set({ error: 'Reconnect to your gardens folder first' })
@@ -208,14 +222,29 @@ export const useLocalGardenStore = create<LocalGardenState>((set, get) => ({
       }
 
       // Unwrapping the identity IS the passphrase check, as on the server.
-      const identity = passphrase ? await unlockLocalGarden(store, passphrase) : undefined
+      let identity = passphrase ? await unlockLocalGarden(store, passphrase) : undefined
+      let upgraded: UpgradeSummary | undefined
+
+      // A garden on its old key stays shut until the person agrees to the
+      // upgrade: opening it would mean writing notes to that key.
+      if (passphrase && identity && (await localGardenNeedsUpgrade(store, identity))) {
+        if (!upgrade) return { needsPassphrase: false, needsUpgrade: true }
+        const scope = localDraftScope(garden.id)
+        const result = await upgradeLocalGarden(store, passphrase, async (reencrypt) => {
+          // Unsaved drafts are sealed to the garden's key too. Best effort: a
+          // browser with no draft store has no drafts to carry over.
+          await rewriteSealedDrafts(scope, reencrypt).catch(() => 0)
+        })
+        identity = result.identity
+        upgraded = result.upgrade
+      }
 
       const { setLocalSession } = await backend()
       setLocalSession({ id: garden.id, store, encrypted: garden.encrypted, identity })
       setActiveBackend({ kind: 'local', gardenId: garden.id })
       set({ openId: garden.id })
       await activateGarden()
-      return { needsPassphrase: false }
+      return { needsPassphrase: false, upgraded }
     } catch (e) {
       // A wrong passphrase lands here, and the garden stays closed.
       set({ error: message(e, 'Could not open the garden') })

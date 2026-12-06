@@ -14,8 +14,10 @@
 
 use std::collections::HashMap;
 
+use age::secrecy::ExposeSecret;
 use tempfile::TempDir;
 use tend_core::{Block, Page};
+use tend_storage::encryption::Keys;
 use tend_storage::{EncryptedFileManager, FileManager};
 use tend_wasm::*;
 use uuid::Uuid;
@@ -168,25 +170,24 @@ fn server_decrypts_what_the_bridge_encrypted() {
         "output is a real age file"
     );
 
+    assert!(
+        tend_storage::encryption::is_post_quantum(&ciphertext),
+        "and a post-quantum one"
+    );
+
     // The server's decrypt path recovers it.
-    let server_identity = {
-        use std::str::FromStr;
-        tend_storage::encryption::Identity::from_str(identity.trim()).unwrap()
-    };
-    let plaintext =
-        tend_storage::encryption::decrypt_with_identity(&ciphertext, &server_identity).unwrap();
-    assert_eq!(plaintext, "secret note body");
+    let server_keys = Keys::parse(&identity).unwrap();
+    assert_eq!(server_keys.decrypt(&ciphertext).unwrap(), "secret note body");
 }
 
 #[test]
 fn bridge_decrypts_what_the_server_encrypted() {
-    let identity = tend_storage::encryption::generate_identity();
+    let keys = Keys::generate();
     let ciphertext =
-        tend_storage::encryption::encrypt_to_recipient("from the server", &identity.to_public())
+        tend_storage::encryption::encrypt_to_recipient("from the server", &keys.recipient().unwrap())
             .unwrap();
 
-    use age::secrecy::ExposeSecret;
-    let identity_str = identity.to_string().expose_secret().to_string();
+    let identity_str = keys.to_text().expose_secret().to_string();
 
     assert_eq!(
         decrypt_with_identity_impl(&ciphertext, &identity_str).unwrap(),
@@ -202,20 +203,89 @@ fn wrapped_identity_crosses_both_ways() {
     let identity = generate_identity_impl();
     let wrapped = wrap_identity_impl(&identity, passphrase).unwrap();
     let unwrapped = tend_storage::encryption::unwrap_identity(&wrapped, passphrase).unwrap();
-    use age::secrecy::ExposeSecret;
-    assert_eq!(unwrapped.to_string().expose_secret().to_string(), identity);
+    assert_eq!(unwrapped.to_text().expose_secret().trim_end(), identity);
 
     // Server wraps; bridge unwraps.
-    let server_identity = tend_storage::encryption::generate_identity();
+    let server_keys = Keys::generate();
     let server_wrapped =
-        tend_storage::encryption::wrap_identity(&server_identity, passphrase).unwrap();
+        tend_storage::encryption::wrap_identity(&server_keys, passphrase).unwrap();
     assert_eq!(
         unwrap_identity_impl(&server_wrapped, passphrase).unwrap(),
-        server_identity.to_string().expose_secret().to_string()
+        server_keys.to_text().expose_secret().trim_end()
     );
 
     // A wrong passphrase fails — this is also how unlock checks it.
     assert!(unwrap_identity_impl(&wrapped, "wrong passphrase").is_err());
+}
+
+/// A legacy garden's key file text (one bare X25519 key) and a note encrypted
+/// to that key: what a garden created before the upgrade holds.
+#[allow(deprecated)]
+fn legacy_identity_and_note(body: &str) -> (String, Vec<u8>) {
+    let old = age::x25519::Identity::generate();
+    let note = age::encrypt(&old.to_public(), body.as_bytes()).unwrap();
+    (old.to_string().expose_secret().to_string(), note)
+}
+
+#[test]
+fn the_bridge_upgrades_a_legacy_garden_the_way_the_server_reads_it() {
+    let (legacy, note) = legacy_identity_and_note("written before the upgrade");
+
+    // Before: readable, flagged, and not writable.
+    assert!(identity_needs_upgrade_impl(&legacy).unwrap());
+    assert_eq!(decrypt_with_identity_impl(&note, &legacy).unwrap(), "written before the upgrade");
+    assert!(identity_to_recipient_impl(&legacy).is_err());
+    assert!(reencrypt_impl(&note, &legacy).is_err(), "nothing to re-encrypt to yet");
+
+    // The bridge upgrades the keys and re-encrypts the note.
+    let upgraded = upgrade_identity_impl(&legacy).unwrap();
+    assert!(!identity_needs_upgrade_impl(&upgraded).unwrap());
+    assert_eq!(upgraded.lines().count(), 2);
+    assert_eq!(upgraded.lines().nth(1).unwrap(), legacy, "the old key is kept, second");
+    assert_eq!(upgrade_identity_impl(&upgraded).unwrap(), upgraded, "re-running changes nothing");
+
+    let rewritten = reencrypt_impl(&note, &upgraded).unwrap().expect("a legacy file is rewritten");
+    assert_eq!(reencrypt_impl(&rewritten, &upgraded).unwrap(), None, "and then left alone");
+
+    // The server reads both the old copy and the new one with those keys.
+    let server_keys = Keys::parse(&upgraded).unwrap();
+    assert!(tend_storage::encryption::is_post_quantum(&rewritten));
+    assert!(!tend_storage::encryption::is_post_quantum(&note));
+    assert_eq!(server_keys.decrypt(&rewritten).unwrap(), "written before the upgrade");
+    assert_eq!(server_keys.decrypt(&note).unwrap(), "written before the upgrade");
+}
+
+#[tokio::test]
+async fn the_bridge_opens_a_legacy_garden_the_server_upgraded() {
+    let dir = TempDir::new().unwrap();
+    let passphrase = "correct-horse-battery-staple";
+    let tend = dir.path().join(".tend");
+    std::fs::create_dir_all(dir.path().join("pages")).unwrap();
+    std::fs::create_dir_all(&tend).unwrap();
+
+    let (legacy, note) = legacy_identity_and_note("old note");
+    std::fs::write(tend.join("identity.age"), encrypt_scrypt_impl(&legacy, passphrase).unwrap())
+        .unwrap();
+    let note_path = dir.path().join("pages").join("Old.md.age");
+    std::fs::write(&note_path, &note).unwrap();
+
+    // The server refuses to open it, upgrades it, then rewrites its files.
+    assert!(matches!(
+        EncryptedFileManager::new(dir.path(), passphrase.to_string()),
+        Err(tend_storage::StorageError::UpgradeRequired)
+    ));
+    assert!(EncryptedFileManager::upgrade_keys(dir.path(), passphrase).unwrap());
+    let efm = EncryptedFileManager::new(dir.path(), passphrase.to_string()).unwrap();
+    assert_eq!(efm.upgrade_files().await.unwrap().rewritten, 1);
+
+    // The bridge unlocks the result and reads the rewritten note and the old copy.
+    let identity =
+        unwrap_identity_impl(&std::fs::read(tend.join("identity.age")).unwrap(), passphrase).unwrap();
+    assert!(!identity_needs_upgrade_impl(&identity).unwrap());
+    let on_disk = std::fs::read(&note_path).unwrap();
+    assert_eq!(reencrypt_impl(&on_disk, &identity).unwrap(), None);
+    assert_eq!(decrypt_with_identity_impl(&on_disk, &identity).unwrap(), "old note");
+    assert_eq!(decrypt_with_identity_impl(&note, &identity).unwrap(), "old note");
 }
 
 #[test]

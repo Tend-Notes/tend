@@ -6,7 +6,8 @@ import { useState, useCallback, useEffect, useRef } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { useSettingsStore, ThemeMode, FontSizePreset, ContentType, TaskStatusSet, TASK_STATUS_SETS } from '../../stores/settingsStore'
 import { usePageStore } from '../../stores/pageStore'
-import { UnlockGardenDialog } from '../ui/UnlockGardenDialog'
+import { UnlockGardenFlow } from '../ui/UnlockGardenFlow'
+import { requestUnlock, type UnlockOutcome } from '../../lib/gardenUnlock'
 import { LocalGardens } from './LocalGardens'
 import { LocalGardenDialog } from '../ui/LocalGardenDialog'
 import { EncryptGardenDialog } from '../ui/EncryptGardenDialog'
@@ -1493,7 +1494,6 @@ function GardensSection() {
   const [confirmArchive, setConfirmArchive] = useState<string | null>(null)
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
   const [unlockGardenId, setUnlockGardenId] = useState<string | null>(null)
-  const [unlocking, setUnlocking] = useState(false)
   // Creating a garden in a local folder goes through the same form; only where
   // the files land differs.
   const [newGardenLocal, setNewGardenLocal] = useState(false)
@@ -1705,36 +1705,28 @@ function GardensSection() {
     }
   }
 
-  const handleUnlockGarden = async (passphrase: string) => {
-    if (!unlockGardenId || !passphrase) return
+  // One attempt to unlock the garden being switched into. The dialogs decide
+  // what to show next (a wrong passphrase, the encryption upgrade an older
+  // garden needs); see UnlockGardenFlow.
+  const attemptUnlockGarden = async (
+    passphrase: string,
+    upgrade: boolean
+  ): Promise<UnlockOutcome> => {
+    if (!unlockGardenId) return { status: 'failed', message: 'No garden to unlock' }
+    await useLocalGardenStore.getState().close()
+    setError(null)
+    return requestUnlock(unlockGardenId, passphrase, upgrade)
+  }
 
+  // The server has the garden open; point the client at it.
+  const finishUnlockGarden = async () => {
+    if (!unlockGardenId) return
+    setCurrentGraphId(unlockGardenId)
+    setUnlockGardenId(null)
     try {
-      setUnlocking(true)
-      await useLocalGardenStore.getState().close()
-      setError(null)
-      // No checkAuthResponse here: this endpoint answers a wrong passphrase
-      // with 401, which has nothing to do with the proxy session.
-      const response = await fetch('/api/v1/gardens/unlock', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: unlockGardenId, passphrase }),
-      })
-
-      if (!response.ok) {
-        const data = await response.json()
-        if (response.status === 401) {
-          throw new Error('Invalid passphrase')
-        }
-        throw new Error(data.error || 'Failed to unlock garden')
-      }
-
-      setCurrentGraphId(unlockGardenId)
-      setUnlockGardenId(null)
       await activateGarden()
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to unlock garden')
-    } finally {
-      setUnlocking(false)
+      setError(err instanceof Error ? err.message : 'Failed to open garden')
     }
   }
 
@@ -1931,9 +1923,10 @@ function GardensSection() {
 
       {/* Unlock dialog for encrypted gardens */}
       {unlockGardenId && (
-        <UnlockGardenDialog
-          busy={unlocking}
-          onSubmit={handleUnlockGarden}
+        <UnlockGardenFlow
+          local={false}
+          attempt={attemptUnlockGarden}
+          onUnlocked={() => void finishUnlockGarden()}
           onCancel={() => setUnlockGardenId(null)}
         />
       )}

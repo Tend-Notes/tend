@@ -47,7 +47,7 @@ export function EncryptGardenDialog({ local, onContinue, onCancel }: EncryptGard
     <GardenChoiceDialog
       icon={<LockIcon />}
       title="Encrypt this garden"
-      intro="Every note will be encrypted on disk with age, to a key your passphrase unwraps. That changes a few things:"
+      intro="Every note will be encrypted on disk with age, to a post-quantum key your passphrase unwraps. That changes a few things:"
       bullets={[
         <>
           <strong className="text-base-08">
@@ -77,8 +77,9 @@ export function EncryptGardenDialog({ local, onContinue, onCancel }: EncryptGard
           <strong className="text-base-05">
             <code className="text-base-0C">age</code> reads it without Tend.
           </strong>{' '}
-          The files are standard age, so <code className="text-base-0C">age -d</code> and your
-          passphrase are enough to get a note back by hand.
+          The files are standard age, so <code className="text-base-0C">age</code> (1.3 or
+          later) and your passphrase are enough to get a note back by hand: the passphrase
+          opens the garden's key file, and the key opens the notes.
         </>,
       ]}
       note="A garden cannot be encrypted after it is created."

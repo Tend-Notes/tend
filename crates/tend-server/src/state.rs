@@ -13,7 +13,7 @@ use tend_core::{ContentType, Page, PageMeta};
 use tend_git::BackupManager;
 use tend_links::LinkIndex;
 use tend_search::{index_exists, SearchIndex};
-use tend_storage::{EncryptedFileManager, FileManager, StorageError};
+use tend_storage::{EncryptedFileManager, FileManager, StorageError, UpgradeReport};
 use tokio::sync::{Mutex, RwLock};
 use tracing::{info, warn};
 
@@ -313,33 +313,62 @@ impl GardenState {
         .await
     }
 
-    /// Create garden state for an encrypted garden
+    /// Create garden state for an encrypted garden, and report what the
+    /// re-encryption pass that runs on every unlock did.
+    ///
+    /// A garden that still has only its legacy X25519 key does not open: the
+    /// error is `StorageError::UpgradeRequired`, and nothing on disk changes.
+    /// `upgrade` is the user's agreement to upgrade it; with it set, the garden
+    /// first gets a post-quantum key and then opens like any other. `upgrade`
+    /// has no effect on a garden that needs none.
     pub async fn new_encrypted(
         data_dir: PathBuf,
         passphrase: String,
+        upgrade: bool,
         git_config: &GitConfig,
         search_config: SearchConfig,
-    ) -> anyhow::Result<Self> {
-        // Constructing the manager unwraps the garden's X25519 identity with the
+    ) -> anyhow::Result<(Self, UpgradeReport)> {
+        if upgrade {
+            EncryptedFileManager::upgrade_keys(&data_dir, &passphrase)?;
+        }
+
+        // Constructing the manager unwraps the garden's keys with the
         // passphrase (scrypt runs once here); a wrong passphrase fails with an
         // "Invalid passphrase" error, so no separate verify step is needed.
         let file_manager = EncryptedFileManager::new(&data_dir, passphrase)?;
 
-        // Eager migration (SEC-25 Part B): re-encrypt any legacy
-        // passphrase-scrypt files to the identity so future reads run no scrypt.
-        // One-time; a no-op once the garden is migrated.
-        if let Err(e) = file_manager.migrate_to_identity().await {
-            tracing::warn!("Encrypted garden identity migration incomplete: {}", e);
-        }
+        // Eager pass (SEC-25 Part B): re-encrypt any file not yet encrypted to
+        // the post-quantum key — the files of a garden just upgraded, what an
+        // interrupted upgrade left behind, and files from the oldest,
+        // passphrase-per-file format. A tree walk once the garden is up to
+        // date. A failure here does not keep the garden shut: every file is
+        // still readable, and the pass runs again at the next unlock.
+        let report = match file_manager.upgrade_files().await {
+            Ok(report) => {
+                if !report.unreadable.is_empty() {
+                    tracing::warn!(
+                        "Encrypted garden has {} file(s) no key opens: {:?}",
+                        report.unreadable.len(),
+                        report.unreadable
+                    );
+                }
+                report
+            }
+            Err(e) => {
+                tracing::warn!("Encrypted garden re-encryption incomplete: {}", e);
+                UpgradeReport::default()
+            }
+        };
 
-        Self::new_with_file_manager(
+        let garden = Self::new_with_file_manager(
             data_dir,
             UnifiedFileManager::Encrypted(file_manager),
             git_config,
             true,
             search_config,
         )
-        .await
+        .await?;
+        Ok((garden, report))
     }
 
     /// Internal constructor with unified file manager
@@ -1082,7 +1111,8 @@ impl UserState {
         event_sender: EventSender,
         garden_id: &str,
         passphrase: String,
-    ) -> anyhow::Result<Self> {
+        upgrade: bool,
+    ) -> anyhow::Result<(Self, UpgradeReport)> {
         ensure_user_dir(&username)?;
 
         let info = Self::garden_info_for(&username, garden_id)?;
@@ -1091,9 +1121,10 @@ impl UserState {
         }
         let garden_path = PathBuf::from(&info.path);
 
-        let garden = GardenState::new_encrypted(
+        let (garden, report) = GardenState::new_encrypted(
             garden_path.clone(),
             passphrase,
+            upgrade,
             &config.git,
             info.search_config,
         )
@@ -1109,7 +1140,7 @@ impl UserState {
         // Same post-unlock index build as a switch into an unlocked garden.
         state.rebuild_after_unlock().await;
 
-        Ok(state)
+        Ok((state, report))
     }
 
     /// Assemble a `UserState` around an already-opened garden, starting its
@@ -1399,12 +1430,14 @@ impl UserState {
         }
     }
 
-    /// Switch to an encrypted garden with passphrase
+    /// Switch to an encrypted garden with passphrase. `upgrade` and the
+    /// returned report are as for [`GardenState::new_encrypted`].
     pub async fn switch_garden_encrypted(
         &self,
         garden_id: &str,
         passphrase: String,
-    ) -> anyhow::Result<PathBuf> {
+        upgrade: bool,
+    ) -> anyhow::Result<UpgradeReport> {
         let info = self.get_garden_info(garden_id)?;
 
         if !info.encrypted {
@@ -1420,9 +1453,10 @@ impl UserState {
             new_data_dir.display()
         );
 
-        let new_garden = GardenState::new_encrypted(
+        let (new_garden, report) = GardenState::new_encrypted(
             new_data_dir.clone(),
             passphrase,
+            upgrade,
             &self.config.git,
             info.search_config,
         )
@@ -1433,7 +1467,7 @@ impl UserState {
 
         info!("User {} encrypted garden switch complete: {}", self.username, garden_id);
 
-        Ok(new_data_dir)
+        Ok(report)
     }
 
     /// Build the RAM-only indices of a just-unlocked encrypted garden.
@@ -1645,20 +1679,24 @@ impl AppState {
     ///
     /// Without the second case the app is wedged: every route, including the
     /// unlock route itself, fails with the same locked error.
+    ///
+    /// `upgrade` and the returned report are as for
+    /// [`GardenState::new_encrypted`]: a garden still on its legacy key fails
+    /// with `StorageError::UpgradeRequired` unless `upgrade` is set.
     pub async fn unlock_user_garden(
         &self,
         username: &str,
         garden_id: &str,
         passphrase: String,
-    ) -> anyhow::Result<()> {
+        upgrade: bool,
+    ) -> anyhow::Result<UpgradeReport> {
         {
             let states = self.user_states.read().await;
             if let Some(state) = states.get(username) {
                 let state = Arc::clone(state);
                 drop(states);
                 self.touch_user_access(username);
-                state.switch_garden_encrypted(garden_id, passphrase).await?;
-                return Ok(());
+                return state.switch_garden_encrypted(garden_id, passphrase, upgrade).await;
             }
         }
 
@@ -1669,21 +1707,21 @@ impl AppState {
             let state = Arc::clone(state);
             drop(states);
             self.touch_user_access(username);
-            state.switch_garden_encrypted(garden_id, passphrase).await?;
-            return Ok(());
+            return state.switch_garden_encrypted(garden_id, passphrase, upgrade).await;
         }
 
-        let user_state = UserState::new_unlocked(
+        let (user_state, report) = UserState::new_unlocked(
             username.to_string(),
             &self.config,
             self.event_sender.clone(),
             garden_id,
             passphrase,
+            upgrade,
         )
         .await?;
 
         self.cache_user_state(&mut states, username, user_state).await;
-        Ok(())
+        Ok(report)
     }
 
     /// Start the backup task for a freshly built state and put it in the cache,
@@ -2133,5 +2171,96 @@ mod index_expiry_tests {
         assert!(garden.claim_expired_index_rebuild().await);
         assert_eq!(garden.get_index_status().await, IndexStatus::Building);
         assert!(!garden.claim_expired_index_rebuild().await);
+    }
+}
+
+/// Opening a garden that is still encrypted with its legacy X25519 key: the
+/// decision the unlock route turns into "ask the user, then upgrade".
+#[cfg(test)]
+mod upgrade_tests {
+    use super::{GardenState, SearchConfig};
+    use crate::config::GitConfig;
+    use age::secrecy::ExposeSecret;
+    use tempfile::TempDir;
+    use tend_storage::{EncryptedFileManager, StorageError, UpgradeReport};
+
+    const PASS: &str = "correct-horse-battery-staple";
+
+    /// A garden as it was before the upgrade: a key file wrapping one bare
+    /// X25519 key, and `notes` pages encrypted to that key.
+    #[allow(deprecated)]
+    fn legacy_garden(notes: usize) -> TempDir {
+        let temp = TempDir::new().unwrap();
+        let old = age::x25519::Identity::generate();
+        std::fs::create_dir_all(temp.path().join(".tend")).unwrap();
+        std::fs::create_dir_all(temp.path().join("pages")).unwrap();
+        std::fs::write(
+            temp.path().join(".tend/identity.age"),
+            tend_storage::encrypt(old.to_string().expose_secret(), PASS).unwrap(),
+        )
+        .unwrap();
+        for i in 0..notes {
+            std::fs::write(
+                temp.path().join(format!("pages/Note {i}.md.age")),
+                age::encrypt(&old.to_public(), format!("- note {i}\n").as_bytes()).unwrap(),
+            )
+            .unwrap();
+        }
+        temp
+    }
+
+    async fn open(temp: &TempDir, passphrase: &str, upgrade: bool) -> anyhow::Result<UpgradeReport> {
+        GardenState::new_encrypted(
+            temp.path().to_path_buf(),
+            passphrase.to_string(),
+            upgrade,
+            &GitConfig::default(),
+            SearchConfig::default(),
+        )
+        .await
+        .map(|(_garden, report)| report)
+    }
+
+    fn is_upgrade_required(result: &anyhow::Result<UpgradeReport>) -> bool {
+        matches!(
+            result.as_ref().err().and_then(|e| e.downcast_ref::<StorageError>()),
+            Some(StorageError::UpgradeRequired)
+        )
+    }
+
+    #[tokio::test]
+    async fn a_legacy_garden_opens_only_once_the_user_agrees() {
+        let temp = legacy_garden(3);
+        let key_file = || std::fs::read(temp.path().join(".tend/identity.age")).unwrap();
+        let before = key_file();
+
+        // Without agreement: refused, and nothing on disk has moved.
+        assert!(is_upgrade_required(&open(&temp, PASS, false).await));
+        assert_eq!(key_file(), before);
+        assert!(!EncryptedFileManager::upgrade_pending(temp.path()));
+
+        // Agreement with the wrong passphrase upgrades nothing either.
+        let wrong = open(&temp, "wrong", true).await;
+        assert!(wrong.unwrap_err().to_string().contains("Invalid passphrase"));
+        assert_eq!(key_file(), before);
+
+        // With agreement: every note is rewritten and the upgrade is finished.
+        let report = open(&temp, PASS, true).await.unwrap();
+        assert_eq!(report, UpgradeReport { rewritten: 3, unreadable: vec![] });
+        assert!(!EncryptedFileManager::upgrade_pending(temp.path()));
+
+        // From then on it opens like any garden, with or without the flag.
+        assert_eq!(open(&temp, PASS, false).await.unwrap(), UpgradeReport::default());
+        assert_eq!(open(&temp, PASS, true).await.unwrap(), UpgradeReport::default());
+    }
+
+    #[tokio::test]
+    async fn the_flag_does_nothing_to_a_garden_that_needs_no_upgrade() {
+        // Degenerate: an empty directory becomes a fresh post-quantum garden.
+        let temp = TempDir::new().unwrap();
+        assert_eq!(open(&temp, PASS, true).await.unwrap(), UpgradeReport::default());
+        let key_file = std::fs::read(temp.path().join(".tend/identity.age")).unwrap();
+        assert_eq!(open(&temp, PASS, true).await.unwrap(), UpgradeReport::default());
+        assert_eq!(std::fs::read(temp.path().join(".tend/identity.age")).unwrap(), key_file);
     }
 }

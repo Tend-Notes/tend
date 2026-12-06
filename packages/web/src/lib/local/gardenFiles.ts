@@ -10,7 +10,7 @@
 // # Concepts
 //
 //   - **session** — an open garden: its store, whether it is encrypted, and
-//     (while unlocked) the X25519 identity. Nothing here is persisted; the
+//     (while unlocked) its keys, the "identity". Nothing here is persisted; the
 //     identity lives in memory for the session and goes on lock.
 //   - **bare name** — what the user typed: "Shopping", or "MyBook/Chapter 14"
 //     for a namespaced type. Not the qualified page name.
@@ -32,8 +32,10 @@ export interface GardenSession {
   readonly store: LocalFolderStore
   readonly encrypted: boolean
   /**
-   * The garden's X25519 identity, present only while an encrypted garden is
-   * unlocked. In memory only — never written, never sent anywhere.
+   * The garden's keys as key file text, present only while an encrypted garden
+   * is unlocked: its post-quantum key and, for a garden upgraded from one, its
+   * old X25519 key on a second line (for reading only). In memory only — never
+   * written, never sent anywhere.
    */
   identity?: string
 }

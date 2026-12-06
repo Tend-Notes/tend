@@ -130,13 +130,75 @@ describe.skipIf(!ready)('tend-wasm bridge (compiled)', () => {
       // getrandom's web backend is what is really under test: without
       // randomness this throws rather than returning a weak key.
       const identity = wasm.generate_identity()
-      expect(identity).toMatch(/^AGE-SECRET-KEY-1/)
+      // A post-quantum key, and only that: a new garden has no legacy key.
+      expect(identity).toMatch(/^AGE-SECRET-KEY-PQ-1[A-Z0-9]+$/)
+      expect(wasm.identity_needs_upgrade(identity)).toBe(false)
 
       const recipient = wasm.identity_to_recipient(identity)
-      expect(recipient).toMatch(/^age1/)
+      expect(recipient).toMatch(/^age1pq1/)
 
       const ciphertext = wasm.encrypt_to_recipient('round trip', recipient)
       expect(wasm.decrypt_with_identity(ciphertext, identity)).toBe('round trip')
+      // Already post-quantum, so an upgrade pass leaves it alone.
+      expect(wasm.reencrypt(ciphertext, identity)).toBeUndefined()
+    })
+
+    // A garden from before the post-quantum upgrade: one X25519 key, a note
+    // encrypted to it. The fixture is built by the Rust suite with age itself,
+    // since Tend no longer has code that writes this format.
+    describe('a garden with only its legacy key', () => {
+      const PASS = 'correct-horse-battery-staple'
+      const legacy = () => readFileSync(`${FIXTURES}legacy-identity.txt`, 'utf8').trim()
+      const note = () => readFileSync(`${FIXTURES}legacy-note.md.age`)
+
+      it('unlocks, reads, and reports that it needs upgrading', () => {
+        const identity = wasm.unwrap_identity(readFileSync(`${FIXTURES}legacy-identity.age`), PASS)
+
+        expect(identity).toBe(legacy())
+        expect(wasm.identity_needs_upgrade(identity)).toBe(true)
+        expect(wasm.decrypt_with_identity(note(), identity)).toBe('note from before the upgrade')
+      })
+
+      it('cannot be written to before the upgrade', () => {
+        expect(() => wasm.identity_to_recipient(legacy())).toThrow(/must be upgraded/)
+        expect(() => wasm.reencrypt(note(), legacy())).toThrow()
+      })
+
+      it('upgrades: a new key first, the old key kept, old files rewritten', () => {
+        const upgraded = wasm.upgrade_identity(legacy())
+        const lines = upgraded.split('\n')
+
+        expect(lines).toHaveLength(2)
+        expect(lines[0]).toMatch(/^AGE-SECRET-KEY-PQ-1/)
+        expect(lines[1]).toBe(legacy())
+        expect(wasm.identity_needs_upgrade(upgraded)).toBe(false)
+        // Running it again mints nothing new.
+        expect(wasm.upgrade_identity(upgraded)).toBe(upgraded)
+
+        const rewritten = wasm.reencrypt(note(), upgraded)
+        expect(rewritten).toBeInstanceOf(Uint8Array)
+        expect(new TextDecoder().decode(rewritten!)).toContain('mlkem768x25519')
+        expect(wasm.reencrypt(rewritten!, upgraded)).toBeUndefined()
+
+        // Both the new file and the old copy still open.
+        expect(wasm.decrypt_with_identity(rewritten!, upgraded)).toBe('note from before the upgrade')
+        expect(wasm.decrypt_with_identity(note(), upgraded)).toBe('note from before the upgrade')
+
+        // And the two-key file survives the passphrase wrapping.
+        expect(wasm.unwrap_identity(wasm.wrap_identity(upgraded, PASS), PASS)).toBe(upgraded)
+      })
+
+      it('reports a file no key opens instead of skipping it', () => {
+        const upgraded = wasm.upgrade_identity(legacy())
+        const table: [string, Uint8Array][] = [
+          ['empty', new Uint8Array()],
+          ['not an age file', new TextEncoder().encode('- plain markdown')],
+          ['a truncated age file', note().slice(0, 40)],
+        ]
+        for (const [name, bytes] of table) {
+          expect(() => wasm.reencrypt(bytes, upgraded), name).toThrow()
+        }
+      })
     })
 
     it('produces real age files', () => {

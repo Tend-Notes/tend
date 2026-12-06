@@ -10,13 +10,16 @@ import {
   forgetLocalGarden,
   isInsideRoot,
   isSupported,
+  localGardenNeedsUpgrade,
   openLocalGarden,
   pickGardensRoot,
   reconnectRoot,
   rootStatus,
   unlockLocalGarden,
+  upgradeLocalGarden,
   RootUnavailableError,
 } from './gardenRoot'
+import { LocalFolderStore } from './LocalFolderStore'
 
 const wasmPath = fileURLToPath(new URL('../wasm/generated/tend_wasm_bg.wasm', import.meta.url))
 const wasmBuilt = existsSync(wasmPath)
@@ -204,7 +207,7 @@ describe.skipIf(!wasmBuilt)('creating gardens', () => {
     })
 
     expect(garden.encrypted).toBe(true)
-    expect(identity).toMatch(/^AGE-SECRET-KEY-1/)
+    expect(identity).toMatch(/^AGE-SECRET-KEY-PQ-1/)
 
     // Both files present, and both are real age ciphertext.
     for (const path of ['.tend/encryption.verify', '.tend/identity.age']) {
@@ -325,4 +328,196 @@ describe('gardenIdFromName', () => {
     expect(gardenIdFromName('Work Notes', ['work-notes'])).toBe('work-notes-2')
     expect(gardenIdFromName('Work Notes', ['work-notes', 'work-notes-2'])).toBe('work-notes-3')
   })
+})
+
+// A garden from before Tend used post-quantum keys. Its key file and a note
+// are fixtures built by the Rust suite with age itself (see wasm/bridge.test.ts
+// for why they are not in git), planted here in the in-memory folder.
+const FIXTURES = fileURLToPath(
+  new URL('../../../../../crates/tend-wasm/tests/fixtures/', import.meta.url)
+)
+const legacyFixtures = existsSync(`${FIXTURES}legacy-identity.age`)
+
+describe.skipIf(!wasmBuilt || !legacyFixtures)('upgrading a garden from its old key', () => {
+  const NOTE = 'note from before the upgrade'
+  const legacyKeyFile = () => new Uint8Array(readFileSync(`${FIXTURES}legacy-identity.age`))
+  const legacyNote = () => new Uint8Array(readFileSync(`${FIXTURES}legacy-note.md.age`))
+  const KEY_FILE = '.tend/identity.age'
+  const MARKER = '.tend/upgrade.pending'
+
+  /** A legacy garden with the legacy note at each of `notes`, plus `extra`. */
+  function legacyGarden(notes: string[], extra: Record<string, string | Uint8Array> = {}) {
+    const seed: Record<string, string | Uint8Array> = { [KEY_FILE]: legacyKeyFile(), ...extra }
+    for (const path of notes) seed[path] = legacyNote()
+    const dir = FakeDirectoryHandle.create(seed)
+    return { dir, store: new LocalFolderStore(dir.asHandle()) }
+  }
+
+  let wasm: Awaited<ReturnType<typeof import('../wasm').loadWasm>>
+  beforeAll(async () => {
+    const { loadWasm } = await import('../wasm')
+    wasm = await loadWasm(readFileSync(wasmPath))
+  })
+
+  const isPostQuantum = (bytes: Uint8Array | undefined) =>
+    new TextDecoder().decode(bytes ?? new Uint8Array()).includes('mlkem768x25519')
+
+  it('says which gardens need it', async () => {
+    const { store } = legacyGarden([])
+    const legacy = await unlockLocalGarden(store, PASSPHRASE)
+    expect(await localGardenNeedsUpgrade(store, legacy)).toBe(true)
+
+    // A garden created today does not.
+    const fresh = await createLocalGarden(new MemoryRegistry(), FakeDirectoryHandle.create().asHandle(), {
+      name: 'Fresh',
+      passphrase: PASSPHRASE,
+    })
+    expect(await localGardenNeedsUpgrade(fresh.store, fresh.identity!)).toBe(false)
+
+    // Nor does one that finished upgrading — but one interrupted does, even
+    // though its key file already has the new key.
+    const upgraded = wasm.upgrade_identity(legacy)
+    expect(await localGardenNeedsUpgrade(fresh.store, upgraded)).toBe(false)
+    await fresh.store.write(MARKER, new Uint8Array())
+    expect(await localGardenNeedsUpgrade(fresh.store, upgraded)).toBe(true)
+  }, 60_000)
+
+  it('rewrites every note wherever it lives, and nothing else', async () => {
+    const notes = [
+      'pages/Old.md.age',
+      'journals/2025/2025_01_20.md.age',
+      'books/MyNovel/Chapter One.md.age',
+      '.tend/templates/t1.md.age',
+      '.tend/prefs.json.age',
+    ]
+    const { dir, store } = legacyGarden(notes, {
+      'pages/plain.md': '- plain',
+      '.tend/content-types.json': '[]',
+      '.git/objects/x.age': "git's business",
+    })
+
+    const { identity, upgrade } = await upgradeLocalGarden(store, PASSPHRASE)
+
+    expect(upgrade).toEqual({ rewritten: notes.length, unreadable: [], pending: false })
+    for (const path of notes) {
+      expect(isPostQuantum(dir.bytesAt(path)), path).toBe(true)
+      expect(wasm.decrypt_with_identity(dir.bytesAt(path)!, identity), path).toBe(NOTE)
+    }
+    // Untouched: plain files, git's files, and no marker left behind.
+    const after = dir.snapshot()
+    expect(after['pages/plain.md']).toBe('- plain')
+    expect(after['.tend/content-types.json']).toBe('[]')
+    expect(after['.git/objects/x.age']).toBe("git's business")
+    expect(MARKER in after).toBe(false)
+
+    // The key file was not mistaken for a note: it still unwraps, now to two
+    // keys, the old one kept second.
+    expect(isPostQuantum(dir.bytesAt(KEY_FILE))).toBe(false)
+    const unlocked = await unlockLocalGarden(store, PASSPHRASE)
+    expect(unlocked).toBe(identity)
+    const lines = identity.split('\n')
+    expect(lines).toHaveLength(2)
+    expect(lines[0]).toMatch(/^AGE-SECRET-KEY-PQ-1/)
+    expect(lines[1]).toMatch(/^AGE-SECRET-KEY-1/)
+    // ...so an old copy of a note still opens.
+    expect(wasm.decrypt_with_identity(legacyNote(), identity)).toBe(NOTE)
+    expect(await localGardenNeedsUpgrade(store, identity)).toBe(false)
+
+    // Doing it again changes nothing.
+    const before = dir.snapshot()
+    const again = await upgradeLocalGarden(store, PASSPHRASE)
+    expect(again.upgrade).toEqual({ rewritten: 0, unreadable: [], pending: false })
+    expect(again.identity).toBe(identity)
+    expect(dir.snapshot()).toEqual(before)
+  }, 60_000)
+
+  it('writes nothing when the passphrase is wrong', async () => {
+    const { dir, store } = legacyGarden(['pages/Old.md.age'])
+    const before = dir.snapshot()
+
+    await expect(upgradeLocalGarden(store, 'wrong passphrase')).rejects.toThrow()
+
+    expect(dir.snapshot()).toEqual(before)
+  }, 30_000)
+
+  it('reports a file no key opens, leaves it alone, and still finishes', async () => {
+    const { dir, store } = legacyGarden(['pages/Good.md.age'], {
+      'pages/Junk.md.age': 'not-real-ciphertext',
+      'pages/Empty.md.age': new Uint8Array(),
+    })
+
+    const { upgrade } = await upgradeLocalGarden(store, PASSPHRASE)
+
+    expect(upgrade).toEqual({
+      rewritten: 1,
+      unreadable: ['pages/Empty.md.age', 'pages/Junk.md.age'],
+      pending: false,
+    })
+    expect(dir.snapshot()['pages/Junk.md.age']).toBe('not-real-ciphertext')
+    // Trying again cannot fix an unreadable file, so it does not hold the
+    // garden in "needs upgrade".
+    expect(await store.exists(MARKER)).toBe(false)
+  }, 30_000)
+
+  it('picks up where an interrupted upgrade stopped', async () => {
+    const notes = ['pages/A.md.age', 'pages/B.md.age', 'pages/C.md.age']
+    const { dir, store } = legacyGarden(notes)
+
+    // The folder goes away while the second note is being written.
+    const write = store.write.bind(store)
+    let noteWrites = 0
+    vi.spyOn(store, 'write').mockImplementation(async (path, data, options) => {
+      if (path.startsWith('pages/') && ++noteWrites === 2) throw new Error('drive unplugged')
+      return write(path, data, options)
+    })
+    await expect(upgradeLocalGarden(store, PASSPHRASE)).rejects.toThrow('drive unplugged')
+    vi.restoreAllMocks()
+
+    // Half done: the marker is still there, one note rewritten, the rest not —
+    // and every note still opens, because the old key was kept.
+    expect(await store.exists(MARKER)).toBe(true)
+    expect(notes.filter((p) => isPostQuantum(dir.bytesAt(p)))).toHaveLength(1)
+    const identity = await unlockLocalGarden(store, PASSPHRASE)
+    for (const path of notes) {
+      expect(wasm.decrypt_with_identity(dir.bytesAt(path)!, identity), path).toBe(NOTE)
+    }
+    // The key file already has the new key, yet the garden still asks.
+    expect(wasm.identity_needs_upgrade(identity)).toBe(false)
+    expect(await localGardenNeedsUpgrade(store, identity)).toBe(true)
+
+    // The second run does only what was left, with the same key.
+    const resumed = await upgradeLocalGarden(store, PASSPHRASE)
+    expect(resumed.identity).toBe(identity)
+    expect(resumed.upgrade).toEqual({ rewritten: 2, unreadable: [], pending: false })
+    expect(notes.every((p) => isPostQuantum(dir.bytesAt(p)))).toBe(true)
+    expect(await store.exists(MARKER)).toBe(false)
+  }, 60_000)
+
+  it('hands the same per-file step to whatever is sealed outside the folder', async () => {
+    const { store } = legacyGarden([])
+    let rewritten: Uint8Array | undefined
+    let alreadyCurrent: Uint8Array | undefined | null = null
+
+    const { identity } = await upgradeLocalGarden(store, PASSPHRASE, async (reencrypt) => {
+      rewritten = reencrypt(legacyNote())
+      alreadyCurrent = reencrypt(rewritten!)
+      expect(() => reencrypt(new TextEncoder().encode('junk'))).toThrow()
+    })
+
+    expect(isPostQuantum(rewritten)).toBe(true)
+    expect(wasm.decrypt_with_identity(rewritten!, identity)).toBe(NOTE)
+    expect(alreadyCurrent).toBeUndefined()
+  }, 30_000)
+
+  it('keeps the marker when the part outside the folder fails', async () => {
+    const { store } = legacyGarden(['pages/A.md.age'])
+
+    await expect(
+      upgradeLocalGarden(store, PASSPHRASE, async () => {
+        throw new Error('draft store unavailable')
+      })
+    ).rejects.toThrow('draft store unavailable')
+
+    expect(await store.exists(MARKER)).toBe(true)
+  }, 30_000)
 })

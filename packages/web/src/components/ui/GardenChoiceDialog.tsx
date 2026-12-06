@@ -26,9 +26,22 @@ export interface GardenChoiceDialogProps {
   note?: ReactNode
   /** Shown above the buttons, for something the user is about to be asked. */
   prompt?: ReactNode
+  /** Why continuing failed, when it did. The dialog stays up to show it. */
+  error?: ReactNode
   continueLabel?: string
+  /**
+   * Continuing is under way: both buttons are disabled, the dialog cannot be
+   * dismissed, and the continue button reads `busyLabel`. For a choice whose
+   * consequence takes a moment and must not be interrupted half-way.
+   */
+  busy?: boolean
+  busyLabel?: string
   onContinue: () => void
-  onCancel: () => void
+  /**
+   * Omit where there is nothing to go back to: the Cancel button and the
+   * click-away dismissal go with it, as they do on the unlock dialog.
+   */
+  onCancel?: () => void
 }
 
 export function GardenChoiceDialog({
@@ -38,12 +51,19 @@ export function GardenChoiceDialog({
   bullets,
   note,
   prompt,
+  error,
   continueLabel = 'Continue',
+  busy = false,
+  busyLabel = 'Working...',
   onContinue,
   onCancel,
 }: GardenChoiceDialogProps) {
   return (
-    <ModalShell onBackdropClick={onCancel} maxWidth="max-w-md" panelClassName="p-4 mx-4 space-y-3">
+    <ModalShell
+      onBackdropClick={busy ? undefined : onCancel}
+      maxWidth="max-w-md"
+      panelClassName="p-4 mx-4 space-y-3"
+    >
       <div className="flex items-center gap-2">
         {icon}
         <h3 className="text-sm font-medium text-base-05">{title}</h3>
@@ -51,28 +71,39 @@ export function GardenChoiceDialog({
 
       <p className="text-xs text-base-04">{intro}</p>
 
-      <ul className="text-xs text-base-04 space-y-1.5 list-disc pl-4">
-        {bullets.map((bullet, i) => (
-          <li key={i}>{bullet}</li>
-        ))}
-      </ul>
+      {bullets.length > 0 && (
+        <ul className="text-xs text-base-04 space-y-1.5 list-disc pl-4">
+          {bullets.map((bullet, i) => (
+            <li key={i}>{bullet}</li>
+          ))}
+        </ul>
+      )}
 
       {note && <p className="text-xs text-base-03">{note}</p>}
       {prompt && <p className="text-xs text-base-0A">{prompt}</p>}
+      {error && (
+        <p role="alert" className="text-xs text-base-08">
+          {error}
+        </p>
+      )}
 
       <div className="flex items-center gap-2 pt-1">
         <button
           onClick={onContinue}
-          className="px-2 py-1 text-xs text-base-05 bg-base-01 border border-base-02 rounded hover:border-base-03 transition-colors"
+          disabled={busy}
+          className="px-2 py-1 text-xs text-base-05 bg-base-01 border border-base-02 rounded hover:border-base-03 transition-colors disabled:opacity-50"
         >
-          {continueLabel}
+          {busy ? busyLabel : continueLabel}
         </button>
-        <button
-          onClick={onCancel}
-          className="px-2 py-1 text-xs text-base-04 hover:text-base-05 transition-colors"
-        >
-          Cancel
-        </button>
+        {onCancel && (
+          <button
+            onClick={onCancel}
+            disabled={busy}
+            className="px-2 py-1 text-xs text-base-04 hover:text-base-05 transition-colors disabled:opacity-50"
+          >
+            Cancel
+          </button>
+        )}
       </div>
     </ModalShell>
   )

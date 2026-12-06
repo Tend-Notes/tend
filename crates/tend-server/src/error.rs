@@ -40,6 +40,12 @@ pub enum AppError {
         garden_id: String,
         message: String,
     },
+    /// The passphrase was right, but the garden is still encrypted with its
+    /// legacy X25519 key. It stays locked until the client repeats the unlock
+    /// with `upgrade: true`, which is how the user's agreement reaches us.
+    UpgradeRequired {
+        garden_id: String,
+    },
 }
 
 impl IntoResponse for AppError {
@@ -100,7 +106,87 @@ impl IntoResponse for AppError {
                 }));
                 (StatusCode::LOCKED, body).into_response()
             }
+            AppError::UpgradeRequired { garden_id } => {
+                let body = Json(json!({
+                    "error": "This garden's encryption must be upgraded before it can be opened.",
+                    "code": "UPGRADE_REQUIRED",
+                    "gardenId": garden_id,
+                }));
+                (StatusCode::CONFLICT, body).into_response()
+            }
         }
+    }
+}
+
+/// Turn a failed unlock into the response the client acts on.
+///
+/// | cause                                   | response                    |
+/// |-----------------------------------------|-----------------------------|
+/// | garden has only its legacy X25519 key   | 409 `UPGRADE_REQUIRED`      |
+/// | wrong passphrase                        | 401 "Invalid passphrase"    |
+/// | anything else                           | 500                         |
+///
+/// The upgrade case is checked by type, the passphrase case by message: that
+/// one reaches here as a `StorageError::Other` string from several places.
+pub fn unlock_error(e: anyhow::Error, garden_id: &str) -> AppError {
+    if matches!(
+        e.downcast_ref::<tend_storage::StorageError>(),
+        Some(tend_storage::StorageError::UpgradeRequired)
+    ) {
+        return AppError::UpgradeRequired { garden_id: garden_id.to_string() };
+    }
+    if e.to_string().contains("Invalid passphrase") {
+        return AppError::Unauthorized("Invalid passphrase".to_string());
+    }
+    AppError::Internal(format!("Failed to unlock garden: {}", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tend_storage::StorageError;
+
+    /// The status and `code` field a response carries.
+    async fn status_and_code(error: AppError) -> (StatusCode, Option<String>) {
+        let response = error.into_response();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        (status, body.get("code").and_then(|c| c.as_str()).map(String::from))
+    }
+
+    #[tokio::test]
+    async fn unlock_error_table() {
+        let cases: Vec<(anyhow::Error, StatusCode, Option<&str>)> = vec![
+            // normal
+            (StorageError::UpgradeRequired.into(), StatusCode::CONFLICT, Some("UPGRADE_REQUIRED")),
+            (
+                StorageError::Other("Invalid passphrase".into()).into(),
+                StatusCode::UNAUTHORIZED,
+                None,
+            ),
+            // boundary: the same causes wrapped in context still read the same
+            (
+                anyhow::Error::from(StorageError::UpgradeRequired).context("opening garden"),
+                StatusCode::CONFLICT,
+                Some("UPGRADE_REQUIRED"),
+            ),
+            // degenerate: an unrelated failure is a server error, not a prompt
+            (anyhow::anyhow!("disk on fire"), StatusCode::INTERNAL_SERVER_ERROR, None),
+            (StorageError::Other(String::new()).into(), StatusCode::INTERNAL_SERVER_ERROR, None),
+        ];
+        for (i, (error, status, code)) in cases.into_iter().enumerate() {
+            let got = status_and_code(unlock_error(error, "g1")).await;
+            assert_eq!(got, (status, code.map(String::from)), "case {i}");
+        }
+    }
+
+    #[tokio::test]
+    async fn upgrade_required_names_the_garden() {
+        let response = AppError::UpgradeRequired { garden_id: "g1".into() }.into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["gardenId"], "g1");
     }
 }
 

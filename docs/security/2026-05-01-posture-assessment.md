@@ -120,6 +120,7 @@ Each finding is cited with `file:line`. Severity is assigned in §6.
 - Per-garden passphrase, not per-user.
 - **Filenames are plaintext on disk** (`encryption.rs:11-12`) — encryption is content-only.
 - Verification file `.tend/encryption.verify` validates passphrase (`encrypted_fs.rs:60-85`).
+- *Update, 2026-12-04:* the scheme described in this section has since changed twice, and the line references above no longer point at it. Note files are encrypted to a per-garden key rather than straight to the passphrase, and as of `age` 0.13 that key is post-quantum (`mlkem768x25519`). The passphrase (scrypt) now only wraps the key file, `.tend/identity.age`. Gardens still on the intermediate X25519 key are upgraded, with the user's agreement, when next unlocked. Not changed by any of this: filenames are plaintext; and copies of notes made before an upgrade (git history, a remote, backups) remain X25519 ciphertext. Current description: the module docs of `crates/tend-storage/src/encryption.rs` and the README's Encryption section.
 
 **Search index for encrypted gardens** is plaintext on disk with a TTL (default 6 hours of inactivity, `state.rs:378-419`). For the duration of the TTL window, an encrypted garden's content is recoverable without the passphrase.
 

@@ -31,6 +31,7 @@ import { contentTypes as contentTypesApi, identity, isDemoMode, AuthExpiredError
 import { useAuthStore } from './stores/authStore'
 import { SessionExpiredOverlay } from './components/ui/SessionExpiredOverlay'
 import { GardenLockedOverlay } from './components/ui/GardenLockedOverlay'
+import { UpgradeReportHost } from './components/ui/UpgradeGardenDialog'
 import { initUserSync, withoutSync } from './lib/userSync'
 import { clearUserScopedContent } from './lib/cacheReset'
 
@@ -377,6 +378,9 @@ function App() {
       {/* Active garden encrypted and locked (the state after a server restart)
           - blocks the UI and asks for the passphrase */}
       <GardenLockedOverlay />
+
+      {/* What an encryption upgrade of a local garden could not do, if anything */}
+      <UpgradeReportHost />
 
       {/* Draft recovery dialog */}
       <DraftRecoveryDialog />

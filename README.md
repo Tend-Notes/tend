@@ -286,8 +286,21 @@ Tend supports optional encryption for gardens. When you create an encrypted gard
 
 - Encryption is chosen when creating a new garden (cannot be added later)
 - Files are stored as `.md.age` instead of `.md`
-- The passphrase is kept in memory while the garden is unlocked
+- Each garden has its own random key. Notes are encrypted to that key, and the key is stored in `.tend/identity.age`, wrapped by your passphrase
+- The key is post-quantum: age's hybrid `mlkem768x25519` (ML-KEM-768 combined with X25519), so notes copied today cannot be decrypted later by a quantum computer
+- The passphrase and key are kept in memory while the garden is unlocked
 - When switching to an encrypted garden, you must enter the passphrase
+
+### Gardens Created Before Post-Quantum Keys
+
+Gardens encrypted by earlier versions of Tend use a classic X25519 key. The first time you unlock one, Tend accepts your passphrase, explains the upgrade, and waits for you to continue. Cancelling leaves the garden locked and exactly as it was.
+
+The upgrade:
+
+- adds a post-quantum key to the garden's key file and re-encrypts every note to it, in place. Same passphrase, same files, same names. It takes a few seconds, and if it is interrupted it carries on at the next unlock
+- keeps the old key in the key file, for decrypting only, so earlier copies of your notes can still be opened
+- **does not change copies made before it.** Anything already in a backup or pushed to a git remote, including the garden's own git history, is still encrypted to the old key. The upgrade protects what is in the garden from then on
+- means older versions of Tend can no longer open the garden
 
 ### What Is NOT Encrypted
 
@@ -309,30 +322,38 @@ The link/tag (backlink) index is handled the same way: for encrypted gardens it 
 
 - **Passphrase recovery is not possible.** If you forget your passphrase, your notes cannot be recovered.
 - **Filenames are the only at-rest exposure.** Note content, the search index, and link/tag metadata are all either encrypted or kept in memory only. Page names (the `.age` filenames) are not encrypted.
-- **Nothing under `.tend/` is pushed to a remote.** Git backup only pushes the encrypted `.age` content; indices and metadata stay local.
+- **Nothing under `.tend/` is pushed to a remote.** Git backup only pushes the encrypted `.age` content; indices and metadata stay local. That includes the garden's key file, `.tend/identity.age`: **a git remote alone is not enough to restore an encrypted garden.** Keep a copy of that file (it is useless without your passphrase) with any backup you rely on.
 - Encryption only protects files at rest. Anyone with access to the running server while a garden is unlocked can read decrypted content.
 
 ### Recovering Files Outside Tend
 
-Encrypted files use the standard age format and can be decrypted using the `age` command-line tool:
+Encrypted files use the standard age format and can be decrypted using the `age` command-line tool, version 1.3 or later (the first with post-quantum keys). Your passphrase opens the garden's key file, and the key file opens the notes:
 
 ```bash
 # Install age (available on macOS, Linux, Windows)
 # macOS: brew install age
 # Linux: apt install age / dnf install age
 # Windows: scoop install age / winget install age
+age --version   # must be 1.3 or later
 
-# Decrypt a single file
-age -d -o "My Page.md" "pages/My Page.md.age"
-
-# Decrypt all files in a garden
 cd /path/to/garden
-for f in pages/*.age journals/*.age; do
-  age -d -o "${f%.age}" "$f"
+
+# 1. Unwrap the garden's key file. age prompts for your passphrase.
+age -d -o keys.txt .tend/identity.age
+
+# 2. Decrypt a single file with it
+age -d -i keys.txt -o "My Page.md" "pages/My Page.md.age"
+
+# ...or every note in the garden
+find . -name '*.md.age' -not -path './.git/*' | while read -r f; do
+  age -d -i keys.txt -o "${f%.age}" "$f"
 done
 
-# age will prompt for your passphrase interactively
+# 3. keys.txt is the garden's secret key in the clear. Remove it when done.
+rm keys.txt
 ```
+
+`keys.txt` holds one key per line. For a garden that was upgraded from an older key, the second line is that old key, so the same commands also decrypt copies of its notes made before the upgrade (an old backup, or an earlier commit checked out from git).
 
 This means you're never locked into Tend - your notes remain accessible with standard tools.
 
@@ -385,7 +406,7 @@ Tend is built with these excellent open source projects:
 | [Tokio](https://tokio.rs) | Async runtime - powers concurrent file I/O, network requests, and background tasks |
 | [Tantivy](https://github.com/quickwit-oss/tantivy) | Full-text search engine - provides fast fuzzy search across all blocks |
 | [gix](https://github.com/Byron/gitoxide) | Pure Rust Git implementation - handles backup commits and push to remote |
-| [age](https://github.com/str4d/rage) | Modern encryption - encrypts garden files at rest with passphrase protection |
+| [age](https://github.com/str4d/rage) | Modern encryption - encrypts garden files at rest to a post-quantum key behind your passphrase |
 | [notify](https://github.com/notify-rs/notify) | File system watcher - detects external changes for multi-client sync |
 | [Comrak](https://github.com/kivikakk/comrak) | CommonMark parser - renders markdown for backlinks and previews |
 
