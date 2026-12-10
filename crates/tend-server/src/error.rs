@@ -141,55 +141,6 @@ pub fn unlock_error(e: anyhow::Error, garden_id: &str) -> AppError {
     AppError::Internal(format!("Failed to unlock garden: {}", e))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tend_storage::StorageError;
-
-    /// The status and `code` field a response carries.
-    async fn status_and_code(error: AppError) -> (StatusCode, Option<String>) {
-        let response = error.into_response();
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        (status, body.get("code").and_then(|c| c.as_str()).map(String::from))
-    }
-
-    #[tokio::test]
-    async fn unlock_error_table() {
-        let cases: Vec<(anyhow::Error, StatusCode, Option<&str>)> = vec![
-            // normal
-            (StorageError::UpgradeRequired.into(), StatusCode::CONFLICT, Some("UPGRADE_REQUIRED")),
-            (
-                StorageError::Other("Invalid passphrase".into()).into(),
-                StatusCode::UNAUTHORIZED,
-                None,
-            ),
-            // boundary: the same causes wrapped in context still read the same
-            (
-                anyhow::Error::from(StorageError::UpgradeRequired).context("opening garden"),
-                StatusCode::CONFLICT,
-                Some("UPGRADE_REQUIRED"),
-            ),
-            // degenerate: an unrelated failure is a server error, not a prompt
-            (anyhow::anyhow!("disk on fire"), StatusCode::INTERNAL_SERVER_ERROR, None),
-            (StorageError::Other(String::new()).into(), StatusCode::INTERNAL_SERVER_ERROR, None),
-        ];
-        for (i, (error, status, code)) in cases.into_iter().enumerate() {
-            let got = status_and_code(unlock_error(error, "g1")).await;
-            assert_eq!(got, (status, code.map(String::from)), "case {i}");
-        }
-    }
-
-    #[tokio::test]
-    async fn upgrade_required_names_the_garden() {
-        let response = AppError::UpgradeRequired { garden_id: "g1".into() }.into_response();
-        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["gardenId"], "g1");
-    }
-}
-
 impl From<tend_storage::StorageError> for AppError {
     fn from(e: tend_storage::StorageError) -> Self {
         match e {
@@ -245,5 +196,54 @@ impl From<anyhow::Error> for AppError {
             };
         }
         AppError::Internal(e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tend_storage::StorageError;
+
+    /// The status and `code` field a response carries.
+    async fn status_and_code(error: AppError) -> (StatusCode, Option<String>) {
+        let response = error.into_response();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        (status, body.get("code").and_then(|c| c.as_str()).map(String::from))
+    }
+
+    #[tokio::test]
+    async fn unlock_error_table() {
+        let cases: Vec<(anyhow::Error, StatusCode, Option<&str>)> = vec![
+            // normal
+            (StorageError::UpgradeRequired.into(), StatusCode::CONFLICT, Some("UPGRADE_REQUIRED")),
+            (
+                StorageError::Other("Invalid passphrase".into()).into(),
+                StatusCode::UNAUTHORIZED,
+                None,
+            ),
+            // boundary: the same causes wrapped in context still read the same
+            (
+                anyhow::Error::from(StorageError::UpgradeRequired).context("opening garden"),
+                StatusCode::CONFLICT,
+                Some("UPGRADE_REQUIRED"),
+            ),
+            // degenerate: an unrelated failure is a server error, not a prompt
+            (anyhow::anyhow!("disk on fire"), StatusCode::INTERNAL_SERVER_ERROR, None),
+            (StorageError::Other(String::new()).into(), StatusCode::INTERNAL_SERVER_ERROR, None),
+        ];
+        for (i, (error, status, code)) in cases.into_iter().enumerate() {
+            let got = status_and_code(unlock_error(error, "g1")).await;
+            assert_eq!(got, (status, code.map(String::from)), "case {i}");
+        }
+    }
+
+    #[tokio::test]
+    async fn upgrade_required_names_the_garden() {
+        let response = AppError::UpgradeRequired { garden_id: "g1".into() }.into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["gardenId"], "g1");
     }
 }

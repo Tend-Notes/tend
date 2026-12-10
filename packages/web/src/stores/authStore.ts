@@ -17,6 +17,7 @@ import { create } from 'zustand'
 import { identity, isDemoMode, onAuthExpired, AuthExpiredError } from '../lib/api'
 import { usePageStore } from './pageStore'
 import { clearContentCaches } from '../lib/cacheReset'
+import { withReauthMarker } from '../lib/reauth'
 
 interface AuthState {
   /** True once /whoami has confirmed we are signed out. */
@@ -110,8 +111,10 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
     // A full navigation - not location.reload(), which can be served from the
     // back/forward or service-worker cache without ever hitting the proxy.
     // This is what gets an installed app (iOS / "save as app") to the login
-    // page, where there is no easy hard reload.
-    window.location.assign(window.location.href)
+    // page, where there is no easy hard reload. The reauth marker exempts it
+    // from the service worker's index.html fallback (see lib/reauth.ts);
+    // without it the SW answers from cache and the dialog loops.
+    window.location.assign(withReauthMarker(window.location.href))
   },
 
   dismiss: () => {

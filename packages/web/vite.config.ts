@@ -2,6 +2,7 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
 import path from 'path'
+import { REAUTH_PATTERN } from './src/lib/reauth'
 
 // Check if building for demo mode (GitHub Pages deployment)
 const isDemo = process.env.VITE_DEMO_MODE === 'true'
@@ -101,6 +102,9 @@ export default defineConfig({
             handler: 'NetworkOnly',
           },
         ],
+        // The "Sign in again" navigation must reach the auth proxy, not the
+        // cached index.html, or an expired session loops (src/lib/reauth.ts).
+        navigateFallbackDenylist: [REAUTH_PATTERN],
         // Pre-cache app shell
         globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
       },

@@ -90,7 +90,9 @@ impl std::error::Error for GardenLocked {}
 /// Unified file manager that handles both encrypted and unencrypted gardens
 pub enum UnifiedFileManager {
     Plain(FileManager),
-    Encrypted(EncryptedFileManager),
+    // Boxed: the encrypted manager carries the garden's keys and is far larger
+    // than the plain one (clippy::large_enum_variant).
+    Encrypted(Box<EncryptedFileManager>),
 }
 
 impl UnifiedFileManager {
@@ -362,7 +364,7 @@ impl GardenState {
 
         let garden = Self::new_with_file_manager(
             data_dir,
-            UnifiedFileManager::Encrypted(file_manager),
+            UnifiedFileManager::Encrypted(Box::new(file_manager)),
             git_config,
             true,
             search_config,
