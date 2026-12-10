@@ -75,16 +75,62 @@ pub enum EncryptionError {
     #[error("Wrong passphrase")]
     WrongPassphrase,
 
+    /// The file asks for more scrypt work than Tend accepts
+    /// ([`SCRYPT_MAX_COST`]). Not a wrong passphrase: nothing was tried.
+    #[error("File needs scrypt cost 2^{required}, above the accepted 2^{SCRYPT_MAX_COST}")]
+    ExcessiveCost { required: u8 },
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 }
 
-/// Encrypt content using age with a passphrase.
+// ============================================================================
+// Passphrase (scrypt) cost
+//
+// Left to itself, age picks scrypt's cost by timing the machine: about one
+// second of work when encrypting, and when decrypting it refuses anything over
+// 16x what the machine seems able to do *at that moment*. So whether the right
+// passphrase opens a garden depended on how busy the machine was - a loaded
+// server or CI runner refused it, and Tend reported "Invalid passphrase".
+//
+// Tend fixes both numbers instead. Scrypt runs once per unlock (the key file),
+// so one second of work is affordable everywhere.
+
+/// The cost every passphrase file is written at: 2^18, age's own "about one
+/// second on a modern machine", and what the browser build always used.
+pub const SCRYPT_COST: u8 = 18;
+
+/// The highest cost accepted when opening a file. Fixed, so the answer does not
+/// depend on load; bounded, so a planted file can't demand unbounded work. 2^22
+/// is what the browser build already accepted.
+pub const SCRYPT_MAX_COST: u8 = 22;
+
+/// Encrypt content using age with a passphrase, at [`SCRYPT_COST`].
 ///
 /// The output is in the standard age format and can be decrypted
 /// using the `age` CLI tool with the same passphrase.
+///
+/// ```
+/// use tend_storage::encryption::{encrypt, scrypt_cost, SCRYPT_COST};
+/// assert_eq!(scrypt_cost(&encrypt("x", "pw").unwrap()), Some(SCRYPT_COST));
+/// ```
 pub fn encrypt(content: &str, passphrase: &str) -> Result<Vec<u8>, EncryptionError> {
-    let recipient = age::scrypt::Recipient::new(SecretString::from(passphrase.to_string()));
+    encrypt_with_cost(content, passphrase, SCRYPT_COST)
+}
+
+/// [`encrypt`] at an explicit scrypt cost `log_n` (work 2^log_n). For tests,
+/// which use a tiny cost to stay fast; production code calls [`encrypt`].
+///
+/// ```
+/// use tend_storage::encryption::{decrypt, encrypt_with_cost, scrypt_cost};
+/// let cheap = encrypt_with_cost("x", "pw", 10).unwrap();
+/// assert_eq!(scrypt_cost(&cheap), Some(10));
+/// assert_eq!(decrypt(&cheap, "pw").unwrap(), "x");
+/// ```
+pub fn encrypt_with_cost(content: &str, passphrase: &str, log_n: u8) -> Result<Vec<u8>, EncryptionError> {
+    assert!((1..64).contains(&log_n), "scrypt cost must be in 1..64");
+    let mut recipient = age::scrypt::Recipient::new(SecretString::from(passphrase.to_string()));
+    recipient.set_work_factor(log_n);
 
     let encrypted = age::encrypt(&recipient, content.as_bytes())
         .map_err(|e| EncryptionError::EncryptionFailed(e.to_string()))?;
@@ -100,12 +146,24 @@ pub fn encrypt(content: &str, passphrase: &str) -> Result<Vec<u8>, EncryptionErr
 
 /// Decrypt content that was encrypted with age passphrase encryption.
 ///
-/// Returns the decrypted content as a UTF-8 string.
+/// Returns the decrypted content as a UTF-8 string. Accepts any cost up to
+/// [`SCRYPT_MAX_COST`], however busy the machine; a higher cost is
+/// [`EncryptionError::ExcessiveCost`], never a wrong passphrase.
+///
+/// ```
+/// use tend_storage::encryption::{decrypt, encrypt_with_cost, EncryptionError};
+/// let sealed = encrypt_with_cost("x", "pw", 10).unwrap();
+/// assert_eq!(decrypt(&sealed, "pw").unwrap(), "x");
+/// // Edge case: the wrong passphrase is reported as exactly that.
+/// assert!(matches!(decrypt(&sealed, "no"), Err(EncryptionError::WrongPassphrase)));
+/// ```
 pub fn decrypt(encrypted: &[u8], passphrase: &str) -> Result<String, EncryptionError> {
-    let identity = age::scrypt::Identity::new(SecretString::from(passphrase.to_string()));
+    let mut identity = age::scrypt::Identity::new(SecretString::from(passphrase.to_string()));
+    identity.set_max_work_factor(SCRYPT_MAX_COST);
 
     let decrypted = age::decrypt(&identity, encrypted).map_err(|e| match e {
         age::DecryptError::DecryptionFailed => EncryptionError::WrongPassphrase,
+        age::DecryptError::ExcessiveWork { required, .. } => EncryptionError::ExcessiveCost { required },
         _ => EncryptionError::DecryptionFailed(e.to_string()),
     })?;
 
@@ -440,6 +498,33 @@ pub fn reencrypt(
     Ok(Some(sealed))
 }
 
+/// The scrypt cost (`log_n`) a passphrase-encrypted age file was written at,
+/// read from its header line `-> scrypt <salt> <log_n>`; `None` for anything
+/// else (a key-encrypted file, garbage). Reads only the header, decrypts
+/// nothing: O(header length).
+///
+/// ```
+/// use tend_storage::encryption::{encrypt_with_cost, scrypt_cost};
+/// assert_eq!(scrypt_cost(&encrypt_with_cost("x", "pw", 12).unwrap()), Some(12));
+/// // Edge case: not a passphrase file at all.
+/// assert_eq!(scrypt_cost(b"not an age file"), None);
+/// ```
+pub fn scrypt_cost(encrypted: &[u8]) -> Option<u8> {
+    if !is_age_encrypted(encrypted) {
+        return None;
+    }
+    // The header is ASCII and ends at the "---" MAC line; the binary payload
+    // follows, so only look at lines before it.
+    encrypted
+        .split(|&b| b == b'\n')
+        .take_while(|line| !line.starts_with(b"---"))
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .find_map(|line| match line.split(' ').collect::<Vec<_>>().as_slice() {
+            ["->", "scrypt", _salt, log_n] => log_n.parse().ok(),
+            _ => None,
+        })
+}
+
 /// Check if data looks like an age-encrypted file.
 ///
 /// Age files start with the ASCII armor header "age-encryption.org/v1"
@@ -459,6 +544,73 @@ pub fn is_age_encrypted(data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tests encrypt at a tiny cost: fast, and far below any ceiling. This
+    /// shadows the glob-imported production `encrypt` (cost 2^18).
+    fn encrypt(content: &str, passphrase: &str) -> Result<Vec<u8>, EncryptionError> {
+        encrypt_with_cost(content, passphrase, 10)
+    }
+
+    /// A cheap passphrase file whose header claims cost `log_n`. Only for costs
+    /// above the ceiling: age refuses those before running scrypt, so no 2^23
+    /// work (or its 8 GiB of memory) is ever spent.
+    fn claiming_cost(log_n: u8) -> Vec<u8> {
+        let file = encrypt_with_cost("x", "pw", 10).unwrap();
+        let header_end = file.windows(4).position(|w| w == b"\n---").unwrap();
+        let header = std::str::from_utf8(&file[..header_end]).unwrap();
+        assert!(header.contains(" 10\n") || header.ends_with(" 10"));
+        let mut out = header.replacen(" 10", &format!(" {log_n}"), 1).into_bytes();
+        out.extend_from_slice(&file[header_end..]);
+        out
+    }
+
+    #[test]
+    fn test_decrypt_by_cost_table() {
+        // (file, passphrase tried, expected)
+        type Want = Result<&'static str, &'static str>;
+        let cases: Vec<(Vec<u8>, &str, Want)> = vec![
+            // normal
+            (encrypt_with_cost("x", "pw", 10).unwrap(), "pw", Ok("x")),
+            (encrypt_with_cost("x", "pw", 12).unwrap(), "pw", Ok("x")),
+            // boundary: above the ceiling is refused as excessive cost, never
+            // as a wrong passphrase, whichever passphrase is tried
+            (claiming_cost(SCRYPT_MAX_COST + 1), "pw", Err("cost")),
+            (claiming_cost(SCRYPT_MAX_COST + 1), "wrong", Err("cost")),
+            (claiming_cost(63), "pw", Err("cost")),
+            // degenerate: wrong passphrase at a normal cost
+            (encrypt_with_cost("x", "pw", 10).unwrap(), "wrong", Err("passphrase")),
+        ];
+        for (i, (sealed, tried, want)) in cases.into_iter().enumerate() {
+            let cost = scrypt_cost(&sealed).unwrap();
+            let got = match decrypt(&sealed, tried) {
+                Ok(s) => Ok(if s == "x" { "x" } else { "other" }),
+                Err(EncryptionError::ExcessiveCost { required }) => {
+                    assert_eq!(required, cost, "case {i}");
+                    Err("cost")
+                }
+                Err(EncryptionError::WrongPassphrase) => Err("passphrase"),
+                Err(e) => panic!("case {i}: unexpected {e}"),
+            };
+            assert_eq!(got, want, "case {i}");
+        }
+    }
+
+    #[test]
+    fn test_scrypt_cost_table() {
+        let keys = Keys::generate();
+        let cases: Vec<(Vec<u8>, Option<u8>)> = vec![
+            (encrypt_with_cost("x", "pw", 10).unwrap(), Some(10)),
+            (encrypt_with_cost("", "pw", 1).unwrap(), Some(1)),
+            (super::encrypt("x", "pw").unwrap(), Some(SCRYPT_COST)),
+            (encrypt_to_recipient("x", &keys.recipient().unwrap()).unwrap(), None),
+            (b"age-encryption.org/v1\n-> scrypt salt notanumber\n---".to_vec(), None),
+            (b"not an age file".to_vec(), None),
+            (Vec::new(), None),
+        ];
+        for (i, (file, want)) in cases.into_iter().enumerate() {
+            assert_eq!(scrypt_cost(&file), want, "case {i}");
+        }
+    }
 
     #[test]
     fn test_encrypt_decrypt_roundtrip() {

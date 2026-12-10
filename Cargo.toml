@@ -94,3 +94,18 @@ tend-wasm = { path = "crates/tend-wasm" }
 [profile.release]
 lto = "thin"  # "true" requires too much RAM for small servers
 strip = true
+
+# Passphrase files use a fixed scrypt cost (tend-storage SCRYPT_COST, 2^18,
+# about a second optimized). Unoptimized it takes many times longer, which
+# made every test that opens a garden crawl. Optimizing just the scrypt crates
+# in debug builds changes speed only, not results.
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3

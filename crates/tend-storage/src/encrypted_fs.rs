@@ -14,11 +14,11 @@ use tend_core::parser::parse_markdown;
 use tend_core::serializer::serialize_page;
 use tend_core::{ContentType, Page, PageMeta};
 use tokio::sync::RwLock;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::encryption::{
-    decrypt, encrypt_to_recipient, reencrypt, unwrap_identity, wrap_identity, EncryptionError,
-    Keys, Recipient,
+    decrypt, encrypt, encrypt_to_recipient, reencrypt, scrypt_cost, unwrap_identity,
+    wrap_identity, EncryptionError, Keys, Recipient, SCRYPT_COST,
 };
 use crate::error::StorageError;
 use crate::fs::{
@@ -46,6 +46,11 @@ use crate::paths::{sheet_meta, sheet_ref_meta, sheet_rel, sort_sheets, ENCRYPTED
 
 /// On-disk location (under `.tend/`) of the passphrase-wrapped key file.
 const IDENTITY_FILE: &str = "identity.age";
+
+/// On-disk location (under `.tend/`) of the passphrase check file, and the
+/// text it decrypts to.
+const VERIFY_FILE: &str = "encryption.verify";
+const VERIFY_TEXT: &str = "tend-encryption-verification";
 
 /// On-disk location (under `.tend/`) of the upgrade marker.
 const UPGRADE_MARKER: &str = "upgrade.pending";
@@ -121,6 +126,9 @@ impl EncryptedFileManager {
         // to it would mean encrypting to that key. The caller asks the user,
         // runs `upgrade_keys`, and comes back.
         let recipient = keys.recipient().ok_or(StorageError::UpgradeRequired)?;
+        // Only a garden that actually opens has its files touched: one waiting
+        // on the upgrade question must stay exactly as it was.
+        Self::normalize_scrypt_costs(&root, &keys, passphrase.expose_secret());
 
         info!("Initialized encrypted garden at: {}", root.display());
 
@@ -149,6 +157,37 @@ impl EncryptedFileManager {
         })
     }
 
+    /// Rewrite the garden's passphrase files (`identity.age`,
+    /// `encryption.verify`) at [`SCRYPT_COST`] if they were written at another
+    /// cost, as files from before Tend fixed the cost were. Runs only after the
+    /// keys unwrapped, so the passphrase is known good. Best effort: a failed
+    /// rewrite is logged and the old file, which still opens, stays.
+    fn normalize_scrypt_costs(root: &Path, keys: &Keys, passphrase: &str) {
+        let tend = root.join(".tend");
+        let off_cost = |name: &str| {
+            std::fs::read(tend.join(name))
+                .ok()
+                .and_then(|bytes| scrypt_cost(&bytes))
+                .is_some_and(|cost| cost != SCRYPT_COST)
+        };
+        if off_cost(IDENTITY_FILE) {
+            match Self::store_keys(root, keys, passphrase) {
+                Ok(()) => info!("Rewrote key file at the standard scrypt cost: {}", root.display()),
+                Err(e) => warn!("Could not rewrite key file at the standard cost: {}", e),
+            }
+        }
+        if off_cost(VERIFY_FILE) {
+            let rewritten = encrypt(VERIFY_TEXT, passphrase)
+                .map_err(|e| e.to_string())
+                .and_then(|sealed| {
+                    write_atomic(&tend.join(VERIFY_FILE), &sealed).map_err(|e| e.to_string())
+                });
+            if let Err(e) = rewritten {
+                warn!("Could not rewrite {} at the standard cost: {}", VERIFY_FILE, e);
+            }
+        }
+    }
+
     /// Wrap `keys` with the passphrase and store them as the garden's key file.
     fn store_keys(root: &Path, keys: &Keys, passphrase: &str) -> Result<(), StorageError> {
         let wrapped = wrap_identity(keys, passphrase)
@@ -170,11 +209,13 @@ impl EncryptedFileManager {
             return Ok(keys);
         }
 
-        let verify_path = root.join(".tend").join("encryption.verify");
+        let verify_path = root.join(".tend").join(VERIFY_FILE);
         if verify_path.exists() {
             let verify = std::fs::read(&verify_path)?;
-            decrypt(&verify, passphrase)
-                .map_err(|_| StorageError::Other("Invalid passphrase".into()))?;
+            decrypt(&verify, passphrase).map_err(|e| match e {
+                EncryptionError::WrongPassphrase => StorageError::Other("Invalid passphrase".into()),
+                other => StorageError::Other(format!("Failed to verify passphrase: {}", other)),
+            })?;
         }
 
         let keys = Keys::generate();
@@ -319,7 +360,7 @@ impl EncryptedFileManager {
 
     /// Verify the passphrase is correct by decrypting the verification file
     pub fn verify_passphrase(root: impl AsRef<Path>, passphrase: &str) -> Result<bool, StorageError> {
-        let verify_path = root.as_ref().join(".tend").join("encryption.verify");
+        let verify_path = root.as_ref().join(".tend").join(VERIFY_FILE);
 
         if !verify_path.exists() {
             return Err(StorageError::Other(
@@ -331,7 +372,7 @@ impl EncryptedFileManager {
 
         match decrypt(&encrypted, passphrase) {
             Ok(content) => {
-                if content == "tend-encryption-verification" {
+                if content == VERIFY_TEXT {
                     Ok(true)
                 } else {
                     Ok(false)
@@ -851,9 +892,75 @@ impl EncryptedFileManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encryption::{encrypt, is_post_quantum};
+    use crate::encryption::{encrypt_with_cost, is_post_quantum, SCRYPT_MAX_COST};
     use crate::names::encode_filename;
     use tempfile::TempDir;
+
+    /// Test fixtures encrypt at a tiny cost (fast, far below the ceiling).
+    /// Shadows the production `encrypt` imported by `super::*`.
+    fn encrypt(content: &str, passphrase: &str) -> Result<Vec<u8>, EncryptionError> {
+        encrypt_with_cost(content, passphrase, 10)
+    }
+
+    #[tokio::test]
+    async fn unlock_rewrites_passphrase_files_at_the_standard_cost() {
+        // (cost the garden's files were written at, cost after unlock)
+        let cases: Vec<(u8, u8)> = vec![
+            (10, SCRYPT_COST),           // cheaper than standard: raised
+            (SCRYPT_COST, SCRYPT_COST),  // already standard: left as is
+        ];
+        for (i, (before, after)) in cases.into_iter().enumerate() {
+            let temp = TempDir::new().unwrap();
+            let tend = temp.path().join(".tend");
+            std::fs::create_dir_all(&tend).unwrap();
+            let keys = Keys::generate();
+            std::fs::write(
+                tend.join(VERIFY_FILE),
+                encrypt_with_cost(VERIFY_TEXT, "test-passphrase", before).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                tend.join(IDENTITY_FILE),
+                encrypt_with_cost(keys.to_text().expose_secret(), "test-passphrase", before).unwrap(),
+            )
+            .unwrap();
+            let identity_before = std::fs::read(tend.join(IDENTITY_FILE)).unwrap();
+
+            let efm = EncryptedFileManager::new(temp.path(), "test-passphrase".into()).unwrap();
+
+            for name in [IDENTITY_FILE, VERIFY_FILE] {
+                let cost = scrypt_cost(&std::fs::read(tend.join(name)).unwrap());
+                assert_eq!(cost, Some(after), "case {i}: {name}");
+            }
+            let identity_after = std::fs::read(tend.join(IDENTITY_FILE)).unwrap();
+            assert_eq!(identity_before == identity_after, before == after, "case {i}: rewritten only when off cost");
+            // Same keys, same passphrase: the garden still opens and reads.
+            assert!(EncryptedFileManager::verify_passphrase(temp.path(), "test-passphrase").unwrap());
+            assert_eq!(efm.recipient.to_string(), keys.recipient().unwrap().to_string(), "case {i}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_file_above_the_ceiling_is_reported_as_such_and_left_alone() {
+        let temp = TempDir::new().unwrap();
+        let tend = temp.path().join(".tend");
+        std::fs::create_dir_all(&tend).unwrap();
+        // A real file at cost 10, its header edited to claim more than the
+        // ceiling: refused before scrypt runs, so nothing heavy happens.
+        let file = encrypt("anything", "test-passphrase").unwrap();
+        let text = String::from_utf8_lossy(&file);
+        let claim = format!(" {}", SCRYPT_MAX_COST + 1);
+        let header_end = file.windows(4).position(|w| w == b"\n---").unwrap();
+        let mut heavy = text[..header_end].replacen(" 10", &claim, 1).into_bytes();
+        heavy.extend_from_slice(&file[header_end..]);
+        std::fs::write(tend.join(IDENTITY_FILE), &heavy).unwrap();
+
+        let err = EncryptedFileManager::new(temp.path(), "test-passphrase".into()).err().unwrap();
+        let msg = err.to_string();
+        assert!(!msg.contains("Invalid passphrase"), "{msg}");
+        assert!(msg.contains("scrypt cost"), "{msg}");
+        assert_eq!(std::fs::read(tend.join(IDENTITY_FILE)).unwrap(), heavy, "left untouched");
+    }
 
     async fn setup() -> (TempDir, EncryptedFileManager) {
         let temp_dir = TempDir::new().unwrap();
