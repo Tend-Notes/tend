@@ -2198,7 +2198,9 @@ mod upgrade_tests {
         std::fs::create_dir_all(temp.path().join("pages")).unwrap();
         std::fs::write(
             temp.path().join(".tend/identity.age"),
-            tend_storage::encrypt(old.to_string().expose_secret(), PASS).unwrap(),
+            // Cheap cost: a fixture, not a real garden (see SCRYPT_COST).
+            tend_storage::encryption::encrypt_with_cost(old.to_string().expose_secret(), PASS, 10)
+                .unwrap(),
         )
         .unwrap();
         for i in 0..notes {
